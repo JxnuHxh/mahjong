@@ -1,0 +1,20 @@
+[Unit]
+Description=Hongzhong Mahjong (WSS)
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=hz-mahjong-voice
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/hz-mahjong/voice-server -addr :18443 -cert /var/lib/hz-mahjong-voice/server-leaf.crt -key /var/lib/hz-mahjong-voice/server.key
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

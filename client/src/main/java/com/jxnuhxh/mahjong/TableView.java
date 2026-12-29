@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,13 +25,19 @@ final class TableView extends View {
     private static final String[] SUIT = {"万", "筒", "条"};
     private static final JSONArray EMPTY = new JSONArray();
     private final MainActivity host;
+    private final Runnable stopMic;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RadialGradient felt = new RadialGradient(640, 300, 850, 0xff167769, 0xff042a31, Shader.TileMode.CLAMP);
     private final List<Hit> hits = new ArrayList<>();
     private JSONObject state;
     private int selected = -1;
+    private int inserted = -1;
+    private long arrangedAt;
     private float scale, dx, dy, startX, startY;
+    private final int touchSlop;
     private Hit pressed;
+    private int dragging = -1;
+    private boolean releaseToPlay, crossed;
     private boolean sent;
     boolean waiting;
     private final TableChat chat;
@@ -50,6 +57,8 @@ final class TableView extends View {
     TableView(MainActivity activity) {
         super(activity);
         host = activity;
+        stopMic = () -> host.voice.stopMic();
+        touchSlop = ViewConfiguration.get(activity).getScaledTouchSlop();
         chat = new TableChat(activity, host::chat);
         paint.setTextAlign(Paint.Align.CENTER);
     }
@@ -57,6 +66,11 @@ final class TableView extends View {
     boolean inRound() {
         JSONObject game = state == null ? null : state.optJSONObject("game");
         return game != null && game.isNull("result");
+    }
+
+    int voiceSeat() {
+        return inRound() && state.optBoolean("voice") && BuildConfig.SERVER_URL.startsWith("wss://")
+                ? state.optInt("seat") : -1;
     }
 
     void show(JSONObject snapshot, boolean connecting) {
@@ -121,6 +135,8 @@ final class TableView extends View {
         state = snapshot;
         waiting = connecting;
         selected = -1;
+        inserted = -1;
+        dragging = -1;
         sent = false;
         removeCallbacks(tick);
         if (game != null && !nowOver) {
@@ -129,7 +145,10 @@ final class TableView extends View {
             countdown();
             if (seconds > 0 && game.optInt("turn") == snapshot.optInt("seat") && meld.isEmpty())
                 host.audio.prompt();
-        } else chat.updateTurn(false, false, 0);
+        } else {
+            chat.updateTurn(false, false, 0);
+            host.audio.updateTurn(-1);
+        }
         invalidate();
     }
 
@@ -144,8 +163,10 @@ final class TableView extends View {
             host.dismissDiscard();
             selected = -1;
             pressed = null;
+            dragging = -1;
         }
         chat.updateTurn(mine, game.optBoolean("claim"), seconds);
+        host.audio.updateTurn(mine ? seconds : -1);
         if (seconds > 0) postDelayed(tick, left - (seconds-1)*1000L);
         invalidate();
     }
@@ -157,6 +178,7 @@ final class TableView extends View {
     void message(int seat, String text) {
         if (seat < 0 || seat >= WIND.length) return;
         chat.add(seat, text);
+        host.audio.quick(text);
         messages[seat] = text;
         expires[seat] = SystemClock.uptimeMillis() + 3500;
         invalidate();
@@ -217,7 +239,9 @@ final class TableView extends View {
             JSONObject result = game.optJSONObject("result");
             if (result == null) {
                 table(c, game);
+                if (voiceSeat() >= 0) microphone(c);
                 bubbles(c);
+                if (dragging >= 0) drawDrag(c);
             } else score(c, game, result);
             button(c, "聊天", 338, 45, 122, 58, SEA, chat::show);
             button(c, "声音", result == null ? 472 : 180, 45, 106, 58, SEA, host.audio::settings);
@@ -277,6 +301,19 @@ final class TableView extends View {
         text(c, "满四人自动开局", 950, 642, 22, MUTED, false);
     }
 
+    private void microphone(Canvas c) {
+        boolean live = host.voice.micOn();
+        button(c, live ? "   关麦" : "   开麦", 112, 466, 154, 60, live ? 0xffb82922 : SEA,
+                live ? stopMic : host.voice::startMic);
+        box(c, 76, 461, 12, 20, 6, WHITE);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(3);
+        c.drawArc(65, 451, 87, 476, 0, 180, false, paint);
+        c.drawLine(76, 476, 76, 482, paint);
+        paint.setStyle(Paint.Style.FILL);
+        if (!live) c.drawLine(62, 453, 90, 480, paint);
+    }
+
     private void bubbles(Canvas c) {
         for (int i=0; i<4; i++) {
             int seat = (state.optInt("seat")+i)%4;
@@ -284,6 +321,10 @@ final class TableView extends View {
             float x = i == 1 ? 1156 : i == 3 ? 174 : i == 2 ? 914 : 196;
             float y = i == 0 ? 459 : 133;
             float width = i == 1 || i == 2 ? 222 : 318;
+            if (i == 0 && voiceSeat() >= 0) {
+                x = 338;
+                width = 254;
+            }
             String s = WIND[seat]+"  "+messages[seat];
             paint.setTypeface(Typeface.DEFAULT_BOLD);
             paint.setTextSize(22);
@@ -354,6 +395,17 @@ final class TableView extends View {
             if (active) box(c, x, y, 194, 68, 34, 0x66ffca56);
             box(c, x, y, 184, 58, 28, active ? GOLD : offline ? 0xff445258 : DARK);
             Avatar.draw(c, seat, x-62, y, active ? 28 : 24);
+            if (voiceSeat() >= 0) {
+                if (seat != me) hits.add(new Hit(new RectF(x-92, y-30, x+92, y+30), -1,
+                        () -> host.voice.mute(seat, WIND[seat])));
+                if (host.voice.muted(seat)) {
+                    box(c, x-43, y+16, 26, 26, 13, DARK);
+                    text(c, "×", x-43, y+15, 22, WHITE, true);
+                } else if (host.voice.talking(seat)) {
+                    box(c, x-43, y+16, 30, 26, 12, DARK);
+                    for (int k = -1; k <= 1; k++) box(c, x-43+k*6, y+16, 4, k == 0 ? 18 : 10, 2, JADE);
+                }
+            }
             text(c, WIND[seat] + (seat == 0 ? "庄" : "") + " · " + info, x+27, y-1, 21, active ? DARK : WHITE, true);
             JSONArray melds = list(p, "melds");
             if (i != 0) {
@@ -403,7 +455,7 @@ final class TableView extends View {
             text(c, label, 292, 540, 22, mine && claim ? GOLD : MUTED, false);
             Tiles.draw(c, last, 373, 510, 44, 59);
         }
-        boolean ready = seconds > 0 && (!dealing || elapsed >= 530);
+        boolean ready = !sent && seconds > 0 && (!dealing || elapsed >= 530);
         if (mine && (landing || !meld.isEmpty())) ready &= elapsed >= 270;
         hand(c, g, mine && !claim, ready);
         if (!mine) {
@@ -412,7 +464,12 @@ final class TableView extends View {
                 text(c, WIND[turn] + "家离线，超时自动出牌", 1090, 540, 23, MUTED, false);
             return;
         }
-        if (!ready) return;
+        if (!ready || dragging >= 0) return;
+        if (!claim && g.optBoolean("drawn")) {
+            if (inserted < 0) button(c, "理牌", 1168, 460, 136, 58, SEA, this::arrange);
+            else if (SystemClock.uptimeMillis() - arrangedAt < 500)
+                button(c, "已理牌", 1168, 460, 136, 58, DARK, () -> {});
+        }
         int right = 1260;
         for (int k = 0; k < moves.length(); k++) {
             JSONObject m = moves.optJSONObject(k);
@@ -437,7 +494,7 @@ final class TableView extends View {
             String tile = name(state.optJSONArray("hand").optInt(selected));
             button(c, "打出 " + tile, right-81, 535, 162, 68, hu ? SEA : GOLD, () -> discard(selected));
         } else if (right == 1260 && seconds > 10) {
-            text(c, "点选手牌后确认，或上滑打出", 1070, 541, 23, WHITE, false);
+            text(c, "上拖松手出牌，拉回取消", 1090, 541, 23, WHITE, false);
         }
         if (seconds <= 10 && right >= 740 && selected < 0) {
             text(c, claim ? "超时将自动过" : "超时将随机出牌", right-120, 536, 24, GOLD, true);
@@ -471,11 +528,21 @@ final class TableView extends View {
         flash(c, tx, ty, elapsed-264);
     }
 
+    private void arrange() {
+        JSONArray tiles = list(state, "hand");
+        int last = tiles.length() - 1;
+        inserted = last;
+        while (inserted > 0 && tiles.optInt(inserted-1) > tiles.optInt(last)) inserted--;
+        arrangedAt = SystemClock.uptimeMillis();
+        host.audio.select();
+        invalidate();
+    }
+
     private void hand(Canvas c, JSONObject g, boolean canDiscard, boolean ready) {
         int me = state.optInt("seat");
         JSONArray tiles = list(state, "hand");
         JSONArray melds = list(g.optJSONArray("players").optJSONObject(me), "melds");
-        int gap = canDiscard && g.optBoolean("drawn") ? 16 : 0;
+        int gap = canDiscard && g.optBoolean("drawn") && inserted < 0 ? 16 : 0;
         float x = 640 - (tiles.length()*84 + gap + melds.length()*176)/2f;
         for (int k = 0; k < melds.length(); k++) {
             JSONObject m = melds.optJSONObject(k);
@@ -488,20 +555,36 @@ final class TableView extends View {
             text(c, type, x+count*20, 610, 22, MUTED, true);
             x += 176;
         }
-        for (int k = 0; k < tiles.length(); k++) {
-            if (k == tiles.length()-1) x += gap;
-            boolean raised = k == selected || (pressed != null && pressed.index == k);
+        for (int slot = 0; slot < tiles.length(); slot++) {
+            if (slot == tiles.length()-1) x += gap;
+            // 只改变显示顺序，点选、拖牌和提交始终用原来的手牌下标。
+            int k = inserted < 0 || slot < inserted ? slot : slot == inserted ? tiles.length()-1 : slot-1;
+            if (k == dragging) {
+                box(c, x+41, 648, 80, 110, 10, 0x6f001719);
+                box(c, x+41, 697, 48, 4, 2, GOLD);
+                x += 84;
+                continue;
+            }
+            boolean raised = (dragging < 0 && k == selected) || (pressed != null && pressed.index == k);
             boolean match = g.optBoolean("claim") && me == g.optInt("turn") && g.optInt("last") == tiles.optInt(k);
             float top = raised ? 578 : match ? 584 : 593;
             if (dealing || (gap > 0 && k == tiles.length()-1)) {
                 float t = Math.min(1, Math.max(0, (elapsed-(dealing ? k*24 : 0))/240f));
                 top += 138*(1-t)*(1-t) - 9*(float)Math.sin(t*Math.PI);
             }
+            if (slot == inserted) {
+                long age = SystemClock.uptimeMillis() - arrangedAt;
+                if (age < 840) {
+                    int alpha = (int) Math.min(255, (840-age)*255/400);
+                    box(c, x+41, top+55, 90, 124, 13, alpha << 24 | (JADE & 0xffffff));
+                    postInvalidateOnAnimation();
+                }
+            }
             if (raised || match) box(c, x+41, top+55, 88, 119, 12, GOLD);
             Tiles.draw(c, tiles.optInt(k), x, top, 82, 111);
             if (canDiscard && ready && top <= 593) {
                 int index = k;
-                hits.add(new Hit(new RectF(x, raised ? 578 : 593, x+84, selected == k ? 689 : 704), index, () -> {
+                hits.add(new Hit(new RectF(x, raised ? 578 : 593, x+84, 704), index, () -> {
                     if (selected == index) discard(index);
                     else {
                         selected = index;
@@ -588,7 +671,10 @@ final class TableView extends View {
     }
 
     void unlock() {
+        if (!sent) return;
+        dragging = -1;
         sent = false;
+        invalidate();
     }
 
     private boolean canWin(JSONArray moves) {
@@ -599,46 +685,98 @@ final class TableView extends View {
     }
 
     private void discard(int index) {
+        if (sent || seconds <= 0) return;
         JSONObject before = state;
+        int tile = state.optJSONArray("hand").optInt(index);
+        if (index == dragging) {
+            send("discard", tile);
+            return;
+        }
         for (Hit h : hits) {
             if (h.index == index) {
                 playedX = h.area.centerX();
                 playedY = h.area.centerY();
             }
         }
-        int tile = state.optJSONArray("hand").optInt(index);
         if (canWin(list(state, "moves"))) {
-            host.confirmDiscard(() -> {
+            host.confirmDiscard(name(tile), () -> {
                 if (state != null && before.optInt("rev") == state.optInt("rev")) send("discard", tile);
             });
         } else send("discard", tile);
+    }
+
+    // 锁定按下的牌。越过触摸容差后，即使拉回原位也不能当成第二次点击。
+    private void drag(float x, float y) {
+        float across = x-startX, up = startY-y;
+        if (dragging < 0 && (across*across + up*up)*scale*scale <= touchSlop*touchSlop) return;
+        dragging = pressed.index;
+        boolean play = up >= 56 && up >= Math.abs(across);
+        if (play && !releaseToPlay) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        crossed |= play;
+        releaseToPlay = play;
+        playedX = Math.max(52, Math.min(1228, pressed.area.centerX()+across));
+        playedY = Math.max(200, Math.min(622, pressed.area.centerY()-up-44));
+    }
+
+    private void drawDrag(Canvas c) {
+        int tile = state.optJSONArray("hand").optInt(dragging);
+        boolean hu = canWin(list(state, "moves"));
+        int color = !releaseToPlay ? MUTED : hu ? 0xffff655a : GOLD;
+        box(c, playedX, playedY+7, 108, 146, 16, 0x68001118);
+        box(c, playedX, playedY, 102, 136, 13, color);
+        Tiles.draw(c, tile, playedX-47, playedY-63, 94, 127);
+        if (sent) return;
+        String hint = !releaseToPlay ? "松手取消" : hu ? "松手放弃自摸" : "松手打出 " + name(tile);
+        // 牌拖进桌面后把提示移回操作区，避免盖住倒计时或其他玩家。
+        float x = Math.max(110, Math.min(1170, playedX)), y = playedY-95;
+        if (y < 375) {
+            x = Math.abs(playedX-640) < 165 ? 950 : 640;
+            y = 536;
+        }
+        boolean coversClock = Math.abs(playedX-737) < 96 && Math.abs(playedY-317) < 94;
+        if (coversClock) hint += "  ·  " + seconds + " 秒";
+        box(c, x, y, coversClock ? 300 : 204, 44, 22, hu && releaseToPlay ? 0xffbd2924 : DARK);
+        text(c, hint, x, y-1, 24, hu && releaseToPlay ? WHITE : color, true);
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         float x = (event.getX()-dx)/scale, y = (event.getY()-dy)/scale;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                pressed = null;
+                releaseToPlay = crossed = false;
                 startX = x;
                 startY = y;
                 for (Hit h : hits) {
                     if (h.area.contains(x, y)) {
-                        pressed = h;
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                        // 关麦立即执行，避免按下后恰逢换人出牌而丢掉抬手事件。
+                        pressed = h;
+                        if (h.click == stopMic) stopMic.run();
                         break;
                     }
                 }
                 break;
+            case MotionEvent.ACTION_MOVE:
+                if (pressed == null || pressed.index < 0 || sent) return true;
+                drag(x, y);
+                break;
             case MotionEvent.ACTION_UP:
                 Hit h = pressed;
+                // 快划可能丢中间帧。仅明显上划可在松手时补判，拉回和临界抖动均取消。
+                if (h != null && h.index >= 0 && !sent && (dragging < 0 || releaseToPlay || !crossed && startY-y >= 84))
+                    drag(x, y);
                 pressed = null;
                 if (h == null) selected = -1;
-                else if (h.index >= 0 && startY-y > 65) {
-                    if (Math.abs(h.area.centerX()-x) <= 42 && startY-y > Math.abs(startX-x)) discard(h.index);
-                } else if (h.area.contains(x,y)) h.click.run();
+                else if (h.index >= 0 && dragging >= 0 && !sent) {
+                    if (releaseToPlay) discard(dragging);
+                    else dragging = -1;
+                } else if (h.click != stopMic && h.area.contains(x,y)) h.click.run();
                 break;
             case MotionEvent.ACTION_CANCEL:
             case MotionEvent.ACTION_POINTER_DOWN:
                 pressed = null;
+                if (!sent) dragging = -1;
                 break;
             default:
                 return true;

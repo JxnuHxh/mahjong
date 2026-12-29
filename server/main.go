@@ -52,10 +52,12 @@ type room struct {
 }
 
 type client struct {
-	conn *websocket.Conn
-	out  chan []byte
-	room *room
-	seat int
+	conn    *websocket.Conn
+	out     chan []byte
+	voice   chan []byte
+	voiceAt time.Time
+	room    *room
+	seat    int
 }
 
 // 只在修改房间和生成快照时持锁，网络写入由每条连接各自处理。
@@ -79,6 +81,7 @@ type snapshot struct {
 	Moves   []move        `json:"moves"`
 	TurnMS  int64         `json:"turnMs,omitempty"`
 	Auto    bool          `json:"auto,omitempty"`
+	Voice   bool          `json:"voice,omitempty"`
 }
 
 func (r *room) playing() bool {
@@ -175,6 +178,7 @@ func (r *room) notify(automatic bool, resumed *client) {
 			continue
 		}
 		s.Seat = i
+		s.Voice = c.voice != nil && r.playing()
 		s.History = nil
 		if c == resumed {
 			s.History = r.history
@@ -346,6 +350,38 @@ func (l *lobby) leave(c *client) {
 	l.broadcast(r, false)
 }
 
+// AMR-WB 23.85 kbps，每 20ms 一帧。座号只由服务端补上，不入历史、不回送。
+func (l *lobby) relayVoice(c *client, frame []byte) {
+	if c.voice == nil || len(frame) != 61 || frame[0] != 0x44 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r := c.room
+	if r == nil || r.seats[c.seat] != c || !r.playing() {
+		return
+	}
+	now := time.Now()
+	if c.voiceAt.Sub(now) >= 200*time.Millisecond {
+		return
+	}
+	if c.voiceAt.Before(now) {
+		c.voiceAt = now
+	}
+	c.voiceAt = c.voiceAt.Add(20 * time.Millisecond)
+	packet := append([]byte{byte(c.seat)}, frame...)
+	for _, peer := range r.seats {
+		if peer == nil || peer == c {
+			continue
+		}
+		// 慢连接丢语音帧，不能挤占牌局消息队列。
+		select {
+		case peer.voice <- packet:
+		default:
+		}
+	}
+}
+
 func (c *client) writeLoop() {
 	defer c.conn.Close()
 	ticker := time.NewTicker(25 * time.Second)
@@ -359,6 +395,8 @@ func (c *client) writeLoop() {
 				return
 			}
 			data = b
+		case data = <-c.voice:
+			kind = websocket.BinaryMessage
 		case <-ticker.C:
 			kind = websocket.PingMessage
 		}
@@ -390,6 +428,9 @@ func (l *lobby) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &client{conn: conn, out: make(chan []byte, 16)}
+	if r.TLS != nil {
+		c.voice = make(chan []byte, 9)
+	}
 	defer conn.Close()
 	defer l.leave(c)
 	go c.writeLoop()
@@ -397,18 +438,28 @@ func (l *lobby) serve(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadDeadline(time.Now().Add(time.Minute))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(time.Minute)) })
 	for {
+		kind, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		if kind == websocket.BinaryMessage {
+			l.relayVoice(c, data)
+			continue
+		}
 		var cmd command
-		if conn.ReadJSON(&cmd) != nil {
+		if json.Unmarshal(data, &cmd) != nil {
 			return
 		}
 		if msg := l.act(c, cmd); msg != "" {
-			c.send(map[string]string{"error": msg})
+			c.send(map[string]string{"error": msg, "request": cmd.Type})
 		}
 	}
 }
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:18080", "HTTP 和 WebSocket 监听地址")
+	cert := flag.String("cert", "", "TLS 证书链文件")
+	key := flag.String("key", "", "TLS 私钥文件")
 	flag.Parse()
 	l := &lobby{rooms: make(map[string]*room)}
 	mux := http.NewServeMux()
@@ -416,5 +467,8 @@ func main() {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	log.Printf("红中赖子麻将 %s", *addr)
 	s := http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+	if *cert != "" || *key != "" {
+		log.Fatal(s.ListenAndServeTLS(*cert, *key))
+	}
 	log.Fatal(s.ListenAndServe())
 }

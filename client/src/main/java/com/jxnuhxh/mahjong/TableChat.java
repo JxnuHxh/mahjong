@@ -18,6 +18,7 @@ import android.widget.*;
 import java.util.function.Consumer;
 
 final class TableChat {
+    static final String[] QUICK = {"快点出牌", "碰个好牌", "打得漂亮", "稍等一下"};
     private static final int WHITE = 0xfffff5df, GOLD = 0xffffce78, DARK = 0xff052b30;
     private final Dialog dialog;
     private final LinearLayout panel;
@@ -90,7 +91,7 @@ final class TableChat {
             dialog.dismiss();
         };
         LinearLayout quick = new LinearLayout(activity);
-        for (String s : new String[]{"快点出牌", "碰个好牌", "打得漂亮", "稍等一下"}) {
+        for (String s : QUICK) {
             quick.addView(button(s, false, () -> submit.accept(s)), new LinearLayout.LayoutParams(0, -1, 1));
         }
         panel.addView(quick, -1, dp(46));

@@ -170,9 +170,18 @@ public final class Tiles {
                 stick(c, x, 88, 20, GREEN);
             }
         } else if (n == 8) {
-            for (int x = 17; x <= 83; x += 22) {
-                stick(c, x, 36, 20, GREEN);
-                stick(c, x, 88, 20, BLUE);
+            // 外四条立住，内四条向心收拢，小牌也能看清每一节。
+            for (int i = 0; i < 2; i++) {
+                stick(c, 15, 36, 20, GREEN);
+                stick(c, 85, 36, 20, GREEN);
+                for (int side = -1; side <= 1; side += 2) {
+                    c.save();
+                    c.translate(50+side*13, 36);
+                    c.rotate(side*13);
+                    stick(c, 0, 0, 19, BLUE);
+                    c.restore();
+                }
+                c.rotate(180, 50, 62);
             }
         } else {
             if (n == 7) stick(c, 50, 28, 14, RED);

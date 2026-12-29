@@ -1,10 +1,12 @@
 package com.jxnuhxh.mahjong;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -21,10 +23,12 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
+import okio.ByteString;
 
 public final class MainActivity extends Activity {
     private final OkHttpClient http = new OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build();
     private WebSocket socket;
+    private WebSocket micRequest;
     private TableView table;
     private AlertDialog discardDialog;
     private SharedPreferences savedSeat;
@@ -32,12 +36,14 @@ public final class MainActivity extends Activity {
     boolean reconnecting;
     private final Runnable retry = () -> enter(resumeRoom());
     GameAudio audio;
+    TableVoice voice;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         savedSeat = getSharedPreferences("seat", MODE_PRIVATE);
         audio = new GameAudio(this);
         table = new TableView(this);
+        voice = new TableVoice(this, table);
         setContentView(table);
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
@@ -76,6 +82,10 @@ public final class MainActivity extends Activity {
                         "{\"type\":\"join\",\"room\":" + JSONObject.quote(room) + "}");
             }
 
+            @Override public void onMessage(WebSocket ws, ByteString data) {
+                voice.receive(ws, data);
+            }
+
             @Override public void onMessage(WebSocket ws, String text) {
                 runOnUiThread(() -> {
                     if (ws != socket) return;
@@ -87,7 +97,7 @@ public final class MainActivity extends Activity {
                             if (table.waiting) {
                                 if (reconnecting) savedSeat.edit().clear().apply();
                                 leave();
-                            } else table.unlock();
+                            } else if (!"chat".equals(state.optString("request"))) table.unlock();
                             toast(state.optString("error"));
                         } else {
                             String key = state.optString("token");
@@ -97,6 +107,7 @@ public final class MainActivity extends Activity {
                                 savedSeat.edit().clear().apply();
                             }
                             table.show(state, false);
+                            syncVoice();
                             reconnecting = false;
                             failures = 0;
                         }
@@ -120,6 +131,8 @@ public final class MainActivity extends Activity {
     private void disconnected(WebSocket ws) {
         runOnUiThread(() -> {
             if (ws == socket) {
+                micRequest = null;
+                voice.connect(null, -1, false);
                 ws.cancel();
                 socket = null;
                 if (reconnecting || table.inRound() && !resumeRoom().isEmpty()) {
@@ -146,8 +159,8 @@ public final class MainActivity extends Activity {
         if (socket != null && !socket.send(data)) disconnected(socket);
     }
 
-    void confirmDiscard(Runnable discard) {
-        discardDialog = new AlertDialog.Builder(this).setTitle("可以自摸，仍要打出这张牌？")
+    void confirmDiscard(String tile, Runnable discard) {
+        discardDialog = new AlertDialog.Builder(this).setTitle("可以自摸，仍要打出" + tile + "？")
                 .setNegativeButton("返回", null).setPositiveButton("继续出牌", (d, i) -> discard.run()).show();
     }
 
@@ -181,6 +194,8 @@ public final class MainActivity extends Activity {
     }
 
     void leave() {
+        micRequest = null;
+        voice.reset();
         table.removeCallbacks(retry);
         reconnecting = false;
         failures = 0;
@@ -192,6 +207,35 @@ public final class MainActivity extends Activity {
 
     void toast(String msg) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+
+    void askMic() {
+        micRequest = socket;
+        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != 1 || micRequest == null) return;
+        WebSocket requested = micRequest;
+        micRequest = null;
+        if (results.length == 0 || results[0] != PackageManager.PERMISSION_GRANTED) {
+            toast("未开启麦克风，仍可以听同桌说话");
+            return;
+        }
+        // 权限对话框收起后 Activity 才恢复音频焦点。换桌、掉线后不自动开麦。
+        table.post(() -> {
+            if (socket == requested && table.voiceSeat() >= 0 && audio.focused() && !voice.micOn())
+                voice.startMic();
+        });
+    }
+
+    void syncVoice() {
+        int seat = table.voiceSeat();
+        if (seat < 0) {
+            micRequest = null;
+            voice.reset();
+        } else voice.connect(audio.focused() ? socket : null, seat, audio.on("listen"));
     }
 
     @Override protected void onResume() {

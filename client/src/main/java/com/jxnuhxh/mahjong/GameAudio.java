@@ -1,6 +1,5 @@
 package com.jxnuhxh.mahjong;
 
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
@@ -10,6 +9,9 @@ import android.media.SoundPool;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 
 final class GameAudio {
     // 顺序与牌值一致，最后三个为碰、杠、自摸。
@@ -21,21 +23,28 @@ final class GameAudio {
             R.raw.call_24, R.raw.call_25, R.raw.call_26, R.raw.call_27, R.raw.call_28, R.raw.call_29,
             R.raw.call_30
     };
-    private final Activity activity;
+    private final MainActivity activity;
     private final SharedPreferences prefs;
     private final AudioManager manager;
     private final AudioFocusRequest focus;
     private final SoundPool pool, music;
     private final Handler cues = new Handler(Looper.getMainLooper());
+    private AlertDialog panel;
+    private int turnSeconds = -1;
     private final int[] calls = new int[CLIPS.length];
+    private final int[] phrases;
+    private final Runnable playPhrase = this::playPhrase;
+    private int pendingPhrase, phraseStream;
+    private long nextPhrase;
     private final int drop, select, stack, deal, chime, win;
     private boolean foreground, focused, ducked;
     private int theme, loop;
     private long nextVoice;
 
-    GameAudio(Activity activity) {
+    GameAudio(MainActivity activity) {
         this.activity = activity;
         prefs = activity.getSharedPreferences("audio", 0);
+        if (!prefs.contains("quick")) prefs.edit().putBoolean("quick", on("voice")).apply();
         manager = activity.getSystemService(AudioManager.class);
         AudioAttributes attrs = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
@@ -59,6 +68,7 @@ final class GameAudio {
         stack = load(R.raw.stack);
         chime = load(R.raw.chime);
         win = load(R.raw.win);
+        phrases = new int[]{load(R.raw.quick_0), load(R.raw.quick_1), load(R.raw.quick_2), load(R.raw.quick_3)};
         // 优先加载自摸、杠、碰和设置页试听用的红中。
         for (int i = calls.length - 1; i >= 0; i--) calls[i] = load(CLIPS[i]);
     }
@@ -68,27 +78,53 @@ final class GameAudio {
     }
 
     void settings() {
-        String[] keys = {"music", "effects", "voice"};
-        boolean[] enabled = {on(keys[0]), on(keys[1]), on(keys[2])};
-        new AlertDialog.Builder(activity).setTitle("声音设置")
-                .setMultiChoiceItems(new String[]{"背景音乐", "落牌和提示音", "普通话报牌"}, enabled,
-                        (d, i, checked) -> {
-                            prefs.edit().putBoolean(keys[i], checked).apply();
-                            if (i != 0) clear();
-                            activate(foreground);
-                            if (checked && i == 1) effect(drop, .85f, 0);
-                            if (checked && i == 2) speak(27, 0);
-                        })
-                .setPositiveButton("完成", null).show();
+        String[] keys = {"music", "effects", "voice", "quick", "listen"};
+        String[] labels = {"背景音乐", "落牌和提示音", "普通话报牌", "快捷语音", "收听同桌语音"};
+        LinearLayout options = new LinearLayout(activity);
+        options.setOrientation(LinearLayout.VERTICAL);
+        float dp = activity.getResources().getDisplayMetrics().density;
+        options.setPadding(Math.round(18*dp), 0, Math.round(18*dp), 0);
+        for (int i = 0; i < keys.length; i++) {
+            String key = keys[i];
+            CheckBox box = new CheckBox(activity);
+            box.setText(labels[i]);
+            box.setTextSize(17);
+            box.setChecked(on(key));
+            box.setOnCheckedChangeListener((b, checked) -> {
+                prefs.edit().putBoolean(key, checked).apply();
+                if (!key.equals("music") && !key.equals("listen")) clear();
+                activate(foreground);
+                if (!checked) return;
+                if (key.equals("effects")) effect(drop, .85f, 0);
+                if (key.equals("voice")) speak(27, 0);
+                if (key.equals("quick")) quick(TableChat.QUICK[2]);
+            });
+            options.addView(box, -1, Math.round(40*dp));
+        }
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(options);
+        panel = new AlertDialog.Builder(activity).setTitle(settingsTitle()).setView(scroll)
+                .setOnDismissListener(d -> panel = null).setPositiveButton("完成", null).show();
     }
 
-    private boolean on(String key) {
+    private String settingsTitle() {
+        return turnSeconds > 0 ? "声音设置  ·  轮到你 " + turnSeconds + " 秒" : "声音设置";
+    }
+
+    void updateTurn(int seconds) {
+        turnSeconds = seconds;
+        if (panel != null) panel.setTitle(settingsTitle());
+    }
+
+    boolean on(String key) {
         return prefs.getBoolean(key, true);
     }
 
+    boolean focused() { return foreground && focused; }
+
     void activate(boolean active) {
         foreground = active;
-        if (active && (on("music") || on("effects") || on("voice"))) {
+        if (active && (on("music") || on("effects") || on("voice") || on("quick") || on("listen"))) {
             setFocus(focused || manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
         } else {
             setFocus(false);
@@ -98,6 +134,7 @@ final class GameAudio {
 
     private void setFocus(boolean value) {
         focused = value;
+        activity.syncVoice();
         if (!focused) clear();
         updateMusic();
     }
@@ -119,12 +156,14 @@ final class GameAudio {
     void clear() {
         cues.removeCallbacksAndMessages(null);
         pool.autoPause();
-        nextVoice = 0;
+        nextVoice = nextPhrase = 0;
+        phraseStream = 0;
         ducked = false;
         volume();
     }
 
     void release() {
+        if (panel != null) panel.dismiss();
         activate(false);
         pool.release();
         music.release();
@@ -141,16 +180,47 @@ final class GameAudio {
         long at = Math.max(nextVoice, SystemClock.uptimeMillis() + delay);
         nextVoice = at + (index == 28 || index == 29 ? 560 : 690);
         cues.postAtTime(() -> {
-            ducked = true;
-            volume();
+            if (phraseStream != 0) pool.stop(phraseStream);
+            phraseStream = 0;
+            nextPhrase = 0;
             pool.play(calls[index], .96f, .96f, 2, 0, 1);
+            duck(nextVoice);
         }, at);
+    }
+
+    // 同桌连续发消息时只留最近一句待播，先念完已排队的牌。
+    void quick(String text) {
+        if (!focused || !on("quick")) return;
+        for (int i = 0; i < phrases.length; i++) {
+            if (!TableChat.QUICK[i].equals(text)) continue;
+            pendingPhrase = phrases[i];
+            cues.removeCallbacks(playPhrase);
+            cues.postDelayed(playPhrase, 100);
+            return;
+        }
+    }
+
+    private void playPhrase() {
+        long now = SystemClock.uptimeMillis();
+        long at = Math.max(nextVoice, nextPhrase);
+        if (at > now) {
+            cues.postAtTime(playPhrase, at);
+            return;
+        }
+        phraseStream = pool.play(pendingPhrase, .82f, .82f, 2, 0, 1);
+        nextPhrase = now + 1000;
+        duck(nextPhrase);
+    }
+
+    private void duck(long until) {
+        ducked = true;
+        volume();
         cues.postAtTime(() -> {
-            if (SystemClock.uptimeMillis() >= nextVoice) {
+            if (SystemClock.uptimeMillis() >= Math.max(nextVoice, nextPhrase)) {
                 ducked = false;
                 volume();
             }
-        }, nextVoice);
+        }, until);
     }
 
     void select() { effect(select, .42f, 0); }
