@@ -21,7 +21,8 @@ final class TableChat {
     private static final int WHITE = 0xfffff5df, GOLD = 0xffffce78, DARK = 0xff052b30;
     private final Dialog dialog;
     private final LinearLayout panel;
-    private final TextView log;
+    private final TextView title, log;
+    private final Button compactBack;
     private final EditText input;
 
     TableChat(Activity activity, Consumer<String> send) {
@@ -41,12 +42,15 @@ final class TableChat {
         dialog.setContentView(panel);
 
         LinearLayout header = new LinearLayout(activity);
-        TextView title = new TextView(activity);
+        title = new TextView(activity);
         title.setText("本局聊天");
         title.setTextSize(18);
         title.setTextColor(GOLD);
+        title.setSingleLine();
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(6), 0, 0, 0);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
         header.addView(button("返回牌桌", false, dialog::dismiss), dp(94), -1);
         panel.addView(header, -1, dp(44));
 
@@ -58,8 +62,9 @@ final class TableChat {
         log.setLineSpacing(dp(4), 1);
         ScrollView history = new ScrollView(activity) {
             @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+                int previousHeight = log.getHeight();
                 super.onLayout(changed, l, t, r, b);
-                scrollTo(0, log.getHeight());
+                if (changed || previousHeight != log.getHeight()) scrollTo(0, log.getHeight());
             }
         };
         history.addView(log);
@@ -90,6 +95,11 @@ final class TableChat {
         }
         panel.addView(quick, -1, dp(46));
         LinearLayout entry = new LinearLayout(activity);
+        compactBack = button("返回牌桌", false, dialog::dismiss);
+        compactBack.setVisibility(View.GONE);
+        compactBack.setSingleLine();
+        compactBack.setPadding(0, 0, 0, 0);
+        entry.addView(compactBack, dp(146), -1);
         Runnable post = () -> submit.accept(input.getText().toString());
         input.setOnEditorActionListener((v, id, event) -> {
             if (id != EditorInfo.IME_ACTION_SEND) return false;
@@ -100,8 +110,10 @@ final class TableChat {
         entry.addView(button("发送", true, post), dp(94), -1);
         panel.addView(entry, -1, dp(48));
         panel.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            boolean compact = b - t < dp(136);
             quick.setVisibility(b - t < dp(204) ? View.GONE : View.VISIBLE);
-            header.setVisibility(b - t < dp(136) ? View.GONE : View.VISIBLE);
+            header.setVisibility(compact ? View.GONE : View.VISIBLE);
+            compactBack.setVisibility(compact ? View.VISIBLE : View.GONE);
         });
     }
 
@@ -125,6 +137,21 @@ final class TableChat {
         dialog.getWindow().setLayout(Math.min(dp(540), m.widthPixels - dp(24)), Math.min(dp(332), m.heightPixels - dp(24)));
     }
 
+    void updateTurn(boolean mine, boolean claim, int seconds) {
+        seconds = Math.max(0, Math.min(60, seconds));
+        String time = " · " + seconds + " 秒";
+        String label = mine ? (claim ? "请选碰杠或过" : "轮到你操作") + time : "本局聊天";
+        if (mine && seconds == 0) label = "等待牌桌同步";
+        if (label.contentEquals(title.getText())) return;
+        boolean urgent = mine && seconds <= 10;
+        title.setText(label);
+        title.setTextColor(urgent ? WHITE : GOLD);
+        title.setBackgroundColor(urgent ? 0xffb82220 : DARK);
+        compactBack.setText(mine ? (claim ? "回桌碰杠" : "回桌操作") + time : "返回牌桌");
+        compactBack.setTextColor(mine && !urgent ? DARK : WHITE);
+        compactBack.setBackgroundTintList(ColorStateList.valueOf(urgent ? 0xffb82220 : mine ? GOLD : 0xff10685d));
+    }
+
     void add(int seat, String text) {
         SpannableString line = new SpannableString("  " + "东南西北".charAt(seat) + "家  " + text);
         ImageSpan face = new ImageSpan(log.getContext(), Avatar.image(seat));
@@ -136,6 +163,7 @@ final class TableChat {
 
     void clear() {
         dialog.dismiss();
+        updateTurn(false, false, 0);
         log.setText("");
         input.setText("");
     }

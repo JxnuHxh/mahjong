@@ -37,6 +37,9 @@ final class TableView extends View {
     private final String[] messages = new String[4];
     private final long[] expires = new long[4];
     private long changedAt;
+    private long deadline;
+    private int seconds;
+    private final Runnable tick = this::countdown;
     private int elapsed;
     private boolean dealing, landing;
     private String meld = "";
@@ -51,15 +54,36 @@ final class TableView extends View {
         paint.setTextAlign(Paint.Align.CENTER);
     }
 
+    boolean inRound() {
+        JSONObject game = state == null ? null : state.optJSONObject("game");
+        return game != null && game.isNull("result");
+    }
+
     void show(JSONObject snapshot, boolean connecting) {
+        // 其他人换线只更新在线状态，保留正在选的牌和原倒计时。
+        if (state != null && snapshot != null && state.optInt("rev") == snapshot.optInt("rev")) {
+            state = snapshot;
+            invalidate();
+            return;
+        }
+        host.dismissDiscard();
         JSONObject old = state == null ? null : state.optJSONObject("game");
         JSONObject game = snapshot == null ? null : snapshot.optJSONObject("game");
         boolean wasOver = old != null && !old.isNull("result");
         boolean nowOver = game != null && !game.isNull("result");
-        dealing = game != null && (old == null || wasOver && !nowOver);
+        dealing = game != null && !host.reconnecting && (old == null || wasOver && !nowOver);
         if (game == null || dealing) {
+            host.audio.clear();
             chat.clear();
             java.util.Arrays.fill(expires, 0);
+        }
+        if (dealing) host.audio.deal();
+        if (snapshot != null && snapshot.has("history")) {
+            JSONArray history = list(snapshot, "history");
+            for (int i=0; i<history.length(); i++) {
+                JSONObject msg = history.optJSONObject(i);
+                chat.add(msg.optInt("seat"), msg.optString("text"));
+            }
         }
         // 别人点准备时，保留自己正在按下的“再来一局”。
         if (!(wasOver && nowOver)) {
@@ -69,17 +93,28 @@ final class TableView extends View {
         }
         landing = false;
         meld = "";
-        if (old != null && game != null && !dealing && !nowOver) {
+        if (old != null && game != null && !dealing && !wasOver) {
             int from = game.optInt("from");
             landing = game.optInt("last") >= 0 && riverSize(game, from) > riverSize(old, from);
+            if (landing) {
+                if (snapshot.optBoolean("auto")) {
+                    playedX = 640;
+                    playedY = 645;
+                }
+                host.audio.discard(game.optInt("last"));
+            }
+            if (nowOver && game.optJSONObject("result").optInt("winner") >= 0)
+                host.audio.win(list(game.optJSONObject("result"), "codes").length());
             int turn = game.optInt("turn");
             if (turn >= 0) {
                 JSONArray a = list(game.optJSONArray("players").optJSONObject(turn), "melds");
                 JSONArray b = list(old.optJSONArray("players").optJSONObject(turn), "melds");
                 for (int j = 0; j < a.length(); j++) {
                     String kind = a.optJSONObject(j).optString("type");
-                    if (j >= b.length() || !kind.equals(b.optJSONObject(j).optString("type")))
+                    if (j >= b.length() || !kind.equals(b.optJSONObject(j).optString("type"))) {
+                        host.audio.meld(kind.equals("peng"));
                         meld = WIND[turn] + "家  " + (kind.equals("peng") ? "碰" : "杠");
+                    }
                 }
             }
         }
@@ -87,6 +122,31 @@ final class TableView extends View {
         waiting = connecting;
         selected = -1;
         sent = false;
+        removeCallbacks(tick);
+        if (game != null && !nowOver) {
+            deadline = SystemClock.elapsedRealtime() + snapshot.optLong("turnMs", 60000);
+            seconds = 0;
+            countdown();
+            if (seconds > 0 && game.optInt("turn") == snapshot.optInt("seat") && meld.isEmpty())
+                host.audio.prompt();
+        } else chat.updateTurn(false, false, 0);
+        invalidate();
+    }
+
+    private void countdown() {
+        long left = Math.max(0, deadline - SystemClock.elapsedRealtime());
+        JSONObject game = state.optJSONObject("game");
+        boolean mine = game.optInt("turn") == state.optInt("seat");
+        int prev = seconds;
+        seconds = (int) ((left + 999) / 1000);
+        if (mine && prev > 10 && seconds > 0 && seconds <= 10) host.audio.prompt();
+        if (seconds == 0) {
+            host.dismissDiscard();
+            selected = -1;
+            pressed = null;
+        }
+        chat.updateTurn(mine, game.optBoolean("claim"), seconds);
+        if (seconds > 0) postDelayed(tick, left - (seconds-1)*1000L);
         invalidate();
     }
 
@@ -109,7 +169,7 @@ final class TableView extends View {
     }
 
     private static String name(int t) {
-        return t == 27 ? "红中" : (t % 9 + 1) + SUIT[t / 9];
+        return t == 27 ? "红中" : "一二三四五六七八九".charAt(t % 9) + SUIT[t / 9];
     }
 
     private void text(Canvas c, String s, float x, float y, float size, int color, boolean bold) {
@@ -147,6 +207,7 @@ final class TableView extends View {
         if (game == null) {
             Shenzhen.draw(c);
             lobby(c);
+            button(c, "声音", 88, 45, 122, 58, SEA, host.audio::settings);
         } else {
             elapsed = (int) (SystemClock.uptimeMillis() - changedAt);
             paint.setShader(felt);
@@ -159,11 +220,12 @@ final class TableView extends View {
                 bubbles(c);
             } else score(c, game, result);
             button(c, "聊天", 338, 45, 122, 58, SEA, chat::show);
-            int duration = result != null ? 990 : dealing || !meld.isEmpty() ? 680 : 495;
+            button(c, "声音", result == null ? 472 : 180, 45, 106, 58, SEA, host.audio::settings);
+            int duration = result != null ? 1240 : 870;
             if (elapsed < duration) postInvalidateOnAnimation();
         }
         if (state != null) {
-            button(c, "退出", 1200, 45, 112, 58, DARK, host::confirmLeave);
+            button(c, inRound() ? "暂离" : "退出", 1200, 45, 112, 58, DARK, host::confirmLeave);
         }
         c.restore();
     }
@@ -183,9 +245,13 @@ final class TableView extends View {
             text(c, "红中赖子麻将", 950, 272, 60, WHITE, true);
             text(c, "四人自摸   ·   红中万能   ·   可碰杠   ·   七对", 950, 336, 22, MUTED, false);
             if (waiting) {
-                text(c, "正在连接牌桌…", 950, 470, 30, JADE, true);
+                String hint = host.reconnecting ? "正在重连 " + host.resumeRoom() + "…" : "正在连接牌桌…";
+                text(c, hint, 950, 470, 30, JADE, true);
                 button(c, "取消", 950, 565, 215, 64, SEA, host::leave);
             } else {
+                String room = host.resumeRoom();
+                if (!room.isEmpty())
+                    button(c, "返回原桌  " + room, 330, 550, 344, 76, GOLD, () -> host.enter(room));
                 button(c, "创建房间", 950, 436, 436, 88, GOLD, () -> host.enter(""));
                 button(c, "加入房间", 950, 548, 436, 88, JADE, host::askRoom);
             }
@@ -263,13 +329,18 @@ final class TableView extends View {
         JSONArray moves = list(state, "moves");
         int last = g.optInt("last");
         boolean claim = g.optBoolean("claim");
+        boolean mine = turn == me;
+        boolean hu = canWin(moves);
+        int relative = turn < 0 ? -1 : (turn+4-me)%4;
         trim(c);
+        TurnLight.illuminate(c, relative, elapsed);
+        if (mine) box(c, 640, 580, 1280, 5, 0, seconds <= 10 ? 0xffff6859 : GOLD);
         button(c, "房号  " + state.optString("room"), 136, 45, 230, 58, DARK,
                 () -> host.copyRoom(state.optString("room")));
         for (int i = 0; i < 4; i++) {
             int seat = (me+i)%4;
             JSONObject p = g.optJSONArray("players").optJSONObject(seat);
-            float x = switch (i) { case 1 -> 1174; case 2 -> 640; default -> 106; };
+            float x = switch (i) { case 1 -> 1174; case 2 -> 640; case 0 -> 112; default -> 106; };
             float y = i == 0 ? 544 : i == 2 ? 44 : 258;
             boolean active = turn == seat;
             if (active && elapsed < 380) {
@@ -277,7 +348,11 @@ final class TableView extends View {
                 box(c, x, y, 166+d*2, 58+d*2, 24+d, (int)(116*(1-elapsed/380f)) << 24 | 0xffd278);
             }
             String info = i == 0 ? "我" : state.optJSONArray("counts").optInt(seat) + " 张";
-            box(c, x, y, 184, 58, 28, active ? GOLD : DARK);
+            if (active && i != 0) info = "出牌";
+            boolean offline = !state.optJSONArray("online").optBoolean(seat);
+            if (offline) info = "离线";
+            if (active) box(c, x, y, 194, 68, 34, 0x66ffca56);
+            box(c, x, y, 184, 58, 28, active ? GOLD : offline ? 0xff445258 : DARK);
             Avatar.draw(c, seat, x-62, y, active ? 28 : 24);
             text(c, WIND[seat] + (seat == 0 ? "庄" : "") + " · " + info, x+27, y-1, 21, active ? DARK : WHITE, true);
             JSONArray melds = list(p, "melds");
@@ -294,22 +369,20 @@ final class TableView extends View {
             for (int k = 0; k < river.length(); k++) {
                 boolean side = i == 1 || i == 3;
                 int cols = side ? 6 : 8;
+                int h = i == 0 ? 47 : 50;
                 float rx = (side ? (i == 1 ? 814 : 232) : 484) + k%cols*39;
-                float ry = (side ? 178 : i == 0 ? 357 : 84) + k/cols*50;
+                float ry = (side ? 178 : i == 0 ? 357 : 84) + k/cols*h;
                 if (last >= 0 && seat == g.optInt("from") && k == river.length()-1) {
                     if (landing && elapsed < 490) {
-                        fly(c, last, i == 0 ? playedX : x, i == 0 ? playedY : y, rx+19, ry+25);
+                        fly(c, last, i == 0 ? playedX : x, i == 0 ? playedY : y, rx+19, ry+h/2f);
                         continue;
                     }
-                    box(c, rx+19, ry+25, 46, 57, 6, GOLD);
+                    box(c, rx+19, ry+h/2f, 46, h+7, 6, GOLD);
                 }
-                Tiles.draw(c, river.optInt(k), rx, ry, 38, 50);
+                Tiles.draw(c, river.optInt(k), rx, ry, 38, h);
             }
         }
-        box(c, 640, 295, 302, 98, 26, 0xff073e3e);
-        String status = turn == -1 ? "等待响应" : turn != me ? WIND[turn] + "家出牌" : claim ? "碰杠选择" : "请出牌";
-        if (canWin(moves)) status = "可自摸";
-        if (elapsed < 650 && !meld.isEmpty()) {
+        if (elapsed < 460 && !meld.isEmpty()) {
             float t = Math.min(1, elapsed/180f);
             float zoom = 1 + .65f*(1-t)*(1-t) - .07f*(float)Math.sin(t*Math.PI);
             c.save();
@@ -321,43 +394,54 @@ final class TableView extends View {
             c.restore();
             flash(c, 640, 295, elapsed-135);
         } else {
-            text(c, status, 640, 273, 26, turn == me ? GOLD : WHITE, true);
-            text(c, "余牌 " + state.optInt("left") + " 张", 640, 317, 22, MUTED, false);
+            TurnCue.draw(c, relative, claim, hu, state.optInt("left"),
+                    turn < 0 ? "" : WIND[turn], elapsed, seconds);
         }
-        if (last >= 0) {
-            text(c, WIND[g.optInt("from")] + "家打出", 283, 544, 23, MUTED, false);
-            Tiles.draw(c, last, 345, 514, 44, 59);
+        if (last >= 0 && !hu) {
+            String source = WIND[g.optInt("from")] + "家";
+            String label = state.optBoolean("auto") ? (landing ? source + "超时代打" : "超时自动过") : source + "打出";
+            text(c, label, 292, 540, 22, mine && claim ? GOLD : MUTED, false);
+            Tiles.draw(c, last, 373, 510, 44, 59);
         }
-        hand(c, g, me == turn && !claim);
-        if (turn != me) {
-            text(c, "等待其他玩家", 1090, 544, 24, MUTED, false);
+        boolean ready = seconds > 0 && (!dealing || elapsed >= 530);
+        if (mine && (landing || !meld.isEmpty())) ready &= elapsed >= 270;
+        hand(c, g, mine && !claim, ready);
+        if (!mine) {
+            if (turn < 0) text(c, "等待其他玩家选择", 1090, 540, 23, MUTED, false);
+            else if (!state.optJSONArray("online").optBoolean(turn))
+                text(c, WIND[turn] + "家离线，超时自动出牌", 1090, 540, 23, MUTED, false);
             return;
         }
+        if (!ready) return;
         int right = 1260;
-        if (!claim && selected >= 0) {
-            button(c, "出牌", right-76, 540, 152, 68, GOLD, () -> discard(selected));
-            right -= 168;
-        }
         for (int k = 0; k < moves.length(); k++) {
             JSONObject m = moves.optJSONObject(k);
             String type = m.optString("type");
             int tile = m.optInt("tile");
             String label = switch (type) {
                 case "pass" -> "过";
-                case "peng" -> "碰";
-                case "gang" -> "杠";
+                case "peng" -> "碰 " + name(tile);
+                case "gang" -> "杠 " + name(tile);
                 case "hu" -> "自摸胡";
                 case "anGang" -> "暗杠 " + name(tile);
                 case "buGang" -> "补杠 " + name(tile);
                 default -> "";
             };
             if (label.isEmpty()) continue;
-            int w = label.length() >= 4 ? 166 : 132;
-            int color = type.equals("pass") ? DARK : type.equals("hu") ? GOLD : JADE;
-            button(c, label, right-w/2f, 540, w, 68, color, () -> send(type, tile));
-            right -= w+14;
+            int w = label.length() >= 4 ? 158 : 132;
+            int color = type.equals("pass") ? DARK : type.equals("hu") || type.equals("gang") ? GOLD : JADE;
+            button(c, label, right-w/2f, 535, w, 68, color, () -> send(type, tile));
+            right -= w+18;
         }
-        if (right == 1260) text(c, "点选手牌，或上滑打出", 1098, 542, 22, WHITE, false);
+        if (!claim && selected >= 0) {
+            String tile = name(state.optJSONArray("hand").optInt(selected));
+            button(c, "打出 " + tile, right-81, 535, 162, 68, hu ? SEA : GOLD, () -> discard(selected));
+        } else if (right == 1260 && seconds > 10) {
+            text(c, "点选手牌后确认，或上滑打出", 1070, 541, 23, WHITE, false);
+        }
+        if (seconds <= 10 && right >= 740 && selected < 0) {
+            text(c, claim ? "超时将自动过" : "超时将随机出牌", right-120, 536, 24, GOLD, true);
+        }
     }
 
     private void fly(Canvas c, int tile, float x, float y, float tx, float ty) {
@@ -369,6 +453,8 @@ final class TableView extends View {
             float p = 1-(1-u)*(1-u);
             float cx = x+(tx-x)*p;
             float cy = y+(ty-y)*p - 246*u*(1-u) - 9*(float)Math.sin(bounce*Math.PI);
+            // 对家的牌从头像下沿飞入，避开顶栏和屏幕边缘。
+            if (y < 84) cy = 140 + (ty-140)*u + 20*u*(1-u) - 2*(float)Math.sin(bounce*Math.PI);
             if (i > 0) {
                 if (t < 1) box(c, cx, cy, 37-4*i, 43-5*i, 14, (82-i*14) << 24 | 0xffcc6b);
                 continue;
@@ -385,7 +471,7 @@ final class TableView extends View {
         flash(c, tx, ty, elapsed-264);
     }
 
-    private void hand(Canvas c, JSONObject g, boolean canDiscard) {
+    private void hand(Canvas c, JSONObject g, boolean canDiscard, boolean ready) {
         int me = state.optInt("seat");
         JSONArray tiles = list(state, "hand");
         JSONArray melds = list(g.optJSONArray("players").optJSONObject(me), "melds");
@@ -405,18 +491,22 @@ final class TableView extends View {
         for (int k = 0; k < tiles.length(); k++) {
             if (k == tiles.length()-1) x += gap;
             boolean raised = k == selected || (pressed != null && pressed.index == k);
-            float top = raised ? 573 : 593;
+            boolean match = g.optBoolean("claim") && me == g.optInt("turn") && g.optInt("last") == tiles.optInt(k);
+            float top = raised ? 578 : match ? 584 : 593;
             if (dealing || (gap > 0 && k == tiles.length()-1)) {
                 float t = Math.min(1, Math.max(0, (elapsed-(dealing ? k*24 : 0))/240f));
                 top += 138*(1-t)*(1-t) - 9*(float)Math.sin(t*Math.PI);
             }
-            if (raised) box(c, x+41, top+55, 88, 119, 12, GOLD);
+            if (raised || match) box(c, x+41, top+55, 88, 119, 12, GOLD);
             Tiles.draw(c, tiles.optInt(k), x, top, 82, 111);
-            if (canDiscard && top <= 593) {
+            if (canDiscard && ready && top <= 593) {
                 int index = k;
-                hits.add(new Hit(new RectF(x, raised ? 573 : 593, x+84, 716), index, () -> {
+                hits.add(new Hit(new RectF(x, raised ? 578 : 593, x+84, selected == k ? 689 : 704), index, () -> {
                     if (selected == index) discard(index);
-                    else selected = index;
+                    else {
+                        selected = index;
+                        host.audio.select();
+                    }
                 }));
             }
             x += 84;
@@ -445,14 +535,15 @@ final class TableView extends View {
                 Tiles.draw(c, hand.optInt(j), x+56*j, 132, 55, 75);
             JSONArray codes = list(r, "codes");
             int hit = r.optInt("hits");
-            text(c, "买 " + codes.length() + " 码     中 " + hit + " 码     每家付 " + (hit+1) + " 分",
-                    640, 254, 26, WHITE, true);
+            int shown = 0;
             for (int i = 0; i < codes.length(); i++) {
                 int tile = codes.optInt(i);
                 float cx = 640 + (i-(codes.length()-1)/2f)*92;
                 boolean matched = tile == 27 || tile%9 == 0 || tile%9 == 4 || tile%9 == 8;
-                float flip = Math.min(1, Math.max(0, (elapsed-i*110)/190f));
-                if (matched && flip == 1) flash(c, cx, 335, elapsed-i*110-190);
+                int age = elapsed - 210 - i*110;
+                float flip = Math.min(1, Math.max(0, age/190f));
+                if (matched && flip > .5f) shown++;
+                if (matched && flip == 1) flash(c, cx, 335, age-190);
                 c.save();
                 c.scale(Math.max(.035f, Math.abs((float)Math.cos(flip*Math.PI))), 1, cx, 335);
                 if (matched && flip > .5f) box(c, cx, 335, 76, 99, 12, GOLD);
@@ -460,6 +551,11 @@ final class TableView extends View {
                 c.restore();
                 if (matched && flip > .5f) text(c, "+1", cx, 401, 21, GOLD, true);
             }
+            boolean revealed = elapsed >= 300 + codes.length()*110;
+            String summary = "买 " + codes.length() + " 码     中 " + shown + " 码";
+            if (revealed) summary += "     每家付 " + (hit+1) + " 分";
+            text(c, summary, 640, 254, 26, WHITE, true);
+            if (!revealed) return;
         }
         for (int i = 0; i < 4; i++) {
             int value = r.optJSONArray("points").optInt(i);
@@ -469,16 +565,20 @@ final class TableView extends View {
             text(c, WIND[i] + "家" + (i == me ? " · 我" : ""), cx+15, 466, 22, WHITE, false);
             text(c, (value>0 ? "+" : "") + value, cx, 510, 37, value>0 ? GOLD : MUTED, true);
         }
-        int n = 0;
+        int n = 0, online = 0;
         JSONArray ready = state.optJSONArray("ready");
-        for (int i = 0; i < 4; i++) if (ready.optBoolean(i)) n++;
+        for (int i = 0; i < 4; i++) {
+            if (ready.optBoolean(i)) n++;
+            if (state.optJSONArray("online").optBoolean(i)) online++;
+        }
         boolean done = ready.optBoolean(me);
-        button(c, done ? "已准备  " + n + "/4" : "再来一局", 640, 627, 330, 82, done ? DARK : GOLD,
+        String next = online == 4 ? "再来一局" : "回房等人";
+        button(c, done ? "已准备  " + n + "/" + online : next, 640, 627, 330, 82, done ? DARK : GOLD,
                 done ? null : () -> send("ready", 0));
     }
 
     private void send(String type, int tile) {
-        if (sent) return;
+        if (sent || seconds == 0 && !type.equals("ready")) return;
         sent = true;
         JSONObject before = state;
         host.play(type, tile, before.optInt("rev"));
@@ -508,7 +608,9 @@ final class TableView extends View {
         }
         int tile = state.optJSONArray("hand").optInt(index);
         if (canWin(list(state, "moves"))) {
-            host.confirmDiscard(() -> { if (before == state) send("discard", tile); });
+            host.confirmDiscard(() -> {
+                if (state != null && before.optInt("rev") == state.optInt("rev")) send("discard", tile);
+            });
         } else send("discard", tile);
     }
 

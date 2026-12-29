@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,15 @@ import (
 
 func TestRoom(t *testing.T) {
 	l := &lobby{rooms: make(map[string]*room)}
+	t.Cleanup(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for _, r := range l.rooms {
+			if r.timer != nil {
+				r.timer.Stop()
+			}
+		}
+	})
 	s := httptest.NewServer(http.HandlerFunc(l.serve))
 	defer s.Close()
 	var clients []*websocket.Conn
@@ -106,10 +116,22 @@ func TestRoom(t *testing.T) {
 	if views[0].Game.Result != nil || views[0].Left != 59 {
 		t.Fatal("再次开局失败")
 	}
+	original := views[3]
 	clients[3].Close()
 	update(3)
-	if views[0].Game != nil || views[0].Online[3] {
-		t.Fatal("有人离开后应回到房间等待")
+	if views[0].Game == nil || views[0].Online[3] || views[0].Rev != original.Rev {
+		t.Fatal("离线不应打断当前牌局")
+	}
+	send(4, command{Type: "join", Room: original.Room})
+	if !strings.Contains(string(read(4)), "error") {
+		t.Fatal("其他人不能顶替离线玩家")
+	}
+	send(4, command{Type: "resume", Room: original.Room, Token: original.Token})
+	clients[3] = clients[4]
+	update(4)
+	if !views[0].Online[3] || views[3].Token != original.Token || views[3].Rev != original.Rev ||
+		!slices.Equal(views[3].Hand, original.Hand) {
+		t.Fatal("重连没有回到原座位和原手牌")
 	}
 }
 
@@ -135,6 +157,7 @@ func TestMissingTile(t *testing.T) {
 	if msg := l.act(c, valid); msg != "" {
 		t.Fatal(msg)
 	}
+	r.timer.Stop()
 }
 
 func TestPrivateMoves(t *testing.T) {

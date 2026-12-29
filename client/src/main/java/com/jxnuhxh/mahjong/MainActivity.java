@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -25,9 +26,17 @@ public final class MainActivity extends Activity {
     private final OkHttpClient http = new OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build();
     private WebSocket socket;
     private TableView table;
+    private AlertDialog discardDialog;
+    private SharedPreferences savedSeat;
+    private int failures;
+    boolean reconnecting;
+    private final Runnable retry = () -> enter(resumeRoom());
+    GameAudio audio;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        savedSeat = getSharedPreferences("seat", MODE_PRIVATE);
+        audio = new GameAudio(this);
         table = new TableView(this);
         setContentView(table);
         if (Build.VERSION.SDK_INT >= 33) {
@@ -47,14 +56,23 @@ public final class MainActivity extends Activity {
         RoomCode.show(this, this::enter);
     }
 
+    String resumeRoom() {
+        return savedSeat.getString("room", "");
+    }
+
     void enter(String room) {
         if (socket != null) return;
+        reconnecting = !room.isEmpty() && room.equals(resumeRoom());
+        String token = reconnecting ? savedSeat.getString("token", "") : "";
         table.show(null, true);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Request request = new Request.Builder().url(BuildConfig.SERVER_URL).build();
         socket = http.newWebSocket(request, new WebSocketListener() {
             @Override public void onOpen(WebSocket ws, Response response) {
-                ws.send(room.isEmpty() ? "{\"type\":\"create\"}" :
+                if (!token.isEmpty()) {
+                    ws.send("{\"type\":\"resume\",\"room\":" + JSONObject.quote(room)
+                            + ",\"token\":" + JSONObject.quote(token) + "}");
+                } else ws.send(room.isEmpty() ? "{\"type\":\"create\"}" :
                         "{\"type\":\"join\",\"room\":" + JSONObject.quote(room) + "}");
             }
 
@@ -66,11 +84,21 @@ public final class MainActivity extends Activity {
                         if ("chat".equals(state.optString("type"))) {
                             table.message(state.getInt("seat"), state.getString("text"));
                         } else if (state.has("error")) {
-                            if (table.waiting) leave();
-                            else table.unlock();
+                            if (table.waiting) {
+                                if (reconnecting) savedSeat.edit().clear().apply();
+                                leave();
+                            } else table.unlock();
                             toast(state.optString("error"));
                         } else {
+                            String key = state.optString("token");
+                            if (!key.isEmpty() && !key.equals(savedSeat.getString("token", ""))) {
+                                savedSeat.edit().putString("room", state.getString("room")).putString("token", key).apply();
+                            } else if (key.isEmpty() && state.getString("room").equals(resumeRoom())) {
+                                savedSeat.edit().clear().apply();
+                            }
                             table.show(state, false);
+                            reconnecting = false;
+                            failures = 0;
                         }
                     } catch (JSONException e) {
                         leave();
@@ -92,8 +120,16 @@ public final class MainActivity extends Activity {
     private void disconnected(WebSocket ws) {
         runOnUiThread(() -> {
             if (ws == socket) {
-                leave();
-                toast("连接已断开，请检查网络后重新进房");
+                ws.cancel();
+                socket = null;
+                if (reconnecting || table.inRound() && !resumeRoom().isEmpty()) {
+                    reconnecting = true;
+                    table.show(null, true);
+                    table.postDelayed(retry, 1000L << Math.min(3, failures++));
+                } else {
+                    leave();
+                    toast("连接已断开，请检查网络后重新进房");
+                }
             }
         });
     }
@@ -111,14 +147,22 @@ public final class MainActivity extends Activity {
     }
 
     void confirmDiscard(Runnable discard) {
-        new AlertDialog.Builder(this).setTitle("可以自摸，仍要打出这张牌？")
+        discardDialog = new AlertDialog.Builder(this).setTitle("可以自摸，仍要打出这张牌？")
                 .setNegativeButton("返回", null).setPositiveButton("继续出牌", (d, i) -> discard.run()).show();
     }
 
+    void dismissDiscard() {
+        if (discardDialog != null) discardDialog.dismiss();
+        discardDialog = null;
+    }
+
     void confirmLeave() {
-        new AlertDialog.Builder(this).setTitle("退出房间？")
-                .setMessage("离开后本局结束，其他玩家将返回房间等待。")
-                .setNegativeButton("取消", null).setPositiveButton("退出", (d, i) -> leave()).show();
+        boolean active = table.inRound();
+        new AlertDialog.Builder(this).setTitle(active ? "暂时离开牌桌？" : "退出房间？")
+                .setMessage(active ? "本局继续，座位保留到结算。超时会随机出牌或自动过，可从大厅返回。"
+                        : "退出后座位将让给其他玩家。")
+                .setNegativeButton(active ? "留在牌桌" : "取消", null)
+                .setPositiveButton(active ? "暂时离开" : "退出", (d, i) -> leave()).show();
     }
 
     void copyRoom(String room) {
@@ -127,8 +171,8 @@ public final class MainActivity extends Activity {
     }
 
     private void back() {
-        if (socket == null) finish();
-        else if (table.waiting) leave();
+        if (table.waiting) leave();
+        else if (socket == null) finish();
         else confirmLeave();
     }
 
@@ -137,6 +181,9 @@ public final class MainActivity extends Activity {
     }
 
     void leave() {
+        table.removeCallbacks(retry);
+        reconnecting = false;
+        failures = 0;
         if (socket != null) socket.cancel();
         socket = null;
         table.show(null, false);
@@ -147,8 +194,19 @@ public final class MainActivity extends Activity {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        audio.activate(true);
+    }
+
+    @Override protected void onPause() {
+        audio.activate(false);
+        super.onPause();
+    }
+
     @Override protected void onDestroy() {
         leave();
+        audio.release();
         super.onDestroy();
     }
 }

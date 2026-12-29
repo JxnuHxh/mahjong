@@ -19,6 +19,7 @@ public final class Tiles {
     private static final Paint BACK = gradient(0xff20a992, 0xff00635e);
     private static final Paint MINT = color(0xff83d8bb), GLEAM = color(0x66ffffff);
     private static final Paint NUMBER = text(INK, 54), WAN = text(RED, 57), ZHONG = text(RED, 90);
+    private static final Paint DOT_RANK = text(BLUE, 29), BAMBOO_RANK = text(GREEN, 29);
 
     private static Paint color(int argb) {
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -63,10 +64,14 @@ public final class Tiles {
             } else if (tile < 9) {
                 c.drawText(NUMBERS[tile], 50, 52, NUMBER);
                 c.drawText("萬", 50, 111, WAN);
-            } else if (tile < 18) {
-                circles(c, tile - 8);
             } else if (tile < 27) {
-                bamboo(c, tile - 17);
+                boolean dots = tile < 18;
+                int rank = tile % 9 + 1;
+                c.drawText(Integer.toString(rank), 17, 27, dots ? DOT_RANK : BAMBOO_RANK);
+                c.translate(6, 23);
+                c.scale(.9f, .80f);
+                if (dots) circles(c, rank);
+                else bamboo(c, rank);
             } else {
                 c.drawText("中", 50, 96, ZHONG);
             }
@@ -165,15 +170,9 @@ public final class Tiles {
                 stick(c, x, 88, 20, GREEN);
             }
         } else if (n == 8) {
-            for (int i = 0; i < 4; i++) {
-                int x = 17 + 22 * i;
-                int angle = i % 2 == 0 ? 16 : -16;
-                c.rotate(angle, x, 37);
-                stick(c, x, 37, 19, GREEN);
-                c.rotate(-angle, x, 37);
-                c.rotate(-angle, x, 87);
-                stick(c, x, 87, 19, BLUE);
-                c.rotate(angle, x, 87);
+            for (int x = 17; x <= 83; x += 22) {
+                stick(c, x, 36, 20, GREEN);
+                stick(c, x, 88, 20, BLUE);
             }
         } else {
             if (n == 7) stick(c, 50, 28, 14, RED);

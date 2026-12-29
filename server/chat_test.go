@@ -62,4 +62,5 @@ func TestRoomChat(t *testing.T) {
 	if err := l.act(a.seats[0], command{Type: "discard", Tile: &tile, Rev: 4}); err != "" || a.rev != 5 {
 		t.Fatalf("聊天后用原版本出牌失败，rev=%d，错误 %s", a.rev, err)
 	}
+	a.timer.Stop()
 }
