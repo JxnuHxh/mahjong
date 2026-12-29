@@ -9,31 +9,38 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
 
 type command struct {
-	move
+	Type string `json:"type"`
+	Text string `json:"text"`
+	Tile *int   `json:"tile"` // 0 是一万，不能用作缺省值
 	Room string `json:"room"`
 	Rev  int    `json:"rev"`
 }
 
 type room struct {
-	id    string
-	seats [4]*client
-	ready [4]bool
-	game  *game
-	rev   int
+	id     string
+	seats  [4]*client
+	ready  [4]bool
+	game   *game
+	rev    int
+	endRev int
 }
 
 type client struct {
-	conn *websocket.Conn
-	out  chan []byte
-	room *room
-	seat int
+	conn     *websocket.Conn
+	out      chan []byte
+	room     *room
+	seat     int
+	lastChat time.Time
 }
 
 // 只在修改房间和生成快照时持锁，网络写入由每条连接各自处理。
@@ -147,7 +154,27 @@ func (l *lobby) act(c *client, cmd command) string {
 		if !slices.Contains(r.seats[:], nil) {
 			r.game = newGame()
 		}
-	} else if cmd.Type == "ready" && r.game != nil && r.game.Result != nil {
+	} else if r.game == nil {
+		return "请等待四人入座"
+	} else if cmd.Type == "chat" {
+		msg := strings.TrimSpace(cmd.Text)
+		if msg == "" || utf8.RuneCountInString(msg) > 60 || strings.IndexFunc(msg, unicode.IsControl) >= 0 {
+			return "请输入 1 至 60 字的单行消息"
+		}
+		if time.Since(c.lastChat) < time.Second {
+			return "消息发得太快，请稍后再试"
+		}
+		c.lastChat = time.Now()
+		event := map[string]any{"type": "chat", "seat": c.seat, "text": msg}
+		for _, peer := range r.seats {
+			peer.send(event)
+		}
+		return "" // 聊天不改变行牌版本。
+	} else if cmd.Type == "ready" && r.game.Result != nil {
+		// 四人可以同时根据同一个结算快照准备。
+		if cmd.Rev < r.endRev || cmd.Rev > r.rev {
+			return "准备消息已过期"
+		}
 		if r.ready[c.seat] {
 			return "已准备"
 		}
@@ -156,8 +183,19 @@ func (l *lobby) act(c *client, cmd command) string {
 			r.ready = [4]bool{}
 			r.game = newGame()
 		}
-	} else if r.game == nil || cmd.Rev != r.rev || !r.game.play(c.seat, cmd.move) {
-		return "当前不能这样操作"
+	} else {
+		m := move{Type: cmd.Type}
+		if cmd.Tile != nil {
+			m.Tile = *cmd.Tile
+		} else if cmd.Type != "pass" && cmd.Type != "hu" {
+			return "缺少牌值"
+		}
+		if cmd.Rev != r.rev || !r.game.play(c.seat, m) {
+			return "当前不能这样操作"
+		}
+		if r.game.Result != nil {
+			r.endRev = r.rev + 1
+		}
 	}
 	r.broadcast()
 	return ""

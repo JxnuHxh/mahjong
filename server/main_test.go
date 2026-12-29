@@ -91,11 +91,16 @@ func TestRoom(t *testing.T) {
 		}
 		v := views[i]
 		m := v.Moves[0] // 碰杠窗口选择过，摸牌后打出第一张可弃牌。
-		send(i, command{move: m, Rev: v.Rev})
+		send(i, command{Type: m.Type, Tile: &m.Tile, Rev: v.Rev})
 		update(4)
 	}
+	endRev := views[0].Rev
+	send(0, map[string]any{"type": "ready", "rev": endRev - 1})
+	if !strings.Contains(string(read(0)), "error") {
+		t.Fatal("不接受结算前的准备消息")
+	}
 	for i := range 4 {
-		send(i, map[string]string{"type": "ready"})
+		send(i, map[string]any{"type": "ready", "rev": endRev})
 		update(4)
 	}
 	if views[0].Game.Result != nil || views[0].Left != 59 {
@@ -105,6 +110,30 @@ func TestRoom(t *testing.T) {
 	update(3)
 	if views[0].Game != nil || views[0].Online[3] {
 		t.Fatal("有人离开后应回到房间等待")
+	}
+}
+
+func TestMissingTile(t *testing.T) {
+	l := &lobby{}
+	r := &room{game: &game{Wall: []int{2}}, rev: 4}
+	r.game.Players[0].Hand = []int{0, 1}
+	c := &client{room: r, out: make(chan []byte, 1)}
+	r.seats[0] = c
+	for _, raw := range []string{`{"type":"discard","rev":4}`, `{"type":"discard","tile":null,"rev":4}`} {
+		var cmd command
+		if err := json.Unmarshal([]byte(raw), &cmd); err != nil {
+			t.Fatal(err)
+		}
+		if l.act(c, cmd) == "" || r.rev != 4 {
+			t.Fatal("缺失牌值不能当作一万")
+		}
+	}
+	var valid command
+	if err := json.Unmarshal([]byte(`{"type":"discard","tile":0,"rev":4}`), &valid); err != nil {
+		t.Fatal(err)
+	}
+	if msg := l.act(c, valid); msg != "" {
+		t.Fatal(msg)
 	}
 }
 
