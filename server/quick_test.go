@@ -26,13 +26,13 @@ func TestQuickMatch(t *testing.T) {
 		Bots   [4]bool `json:"bots"`
 		Online [4]bool `json:"online"`
 	}
-	if json.Unmarshal(<-east.out, &s) != nil || !s.Quick || s.FillMS < 4800 || s.FillMS > 5000 || l.expire(r, r.rev) {
-		t.Fatal("第一名 AI 应在 5 秒后入座")
+	if json.Unmarshal(<-east.out, &s) != nil || !s.Quick || s.FillMS < 2800 || s.FillMS > 3000 || l.expire(r, r.rev) {
+		t.Fatal("第一名 AI 应在 3 秒后入座")
 	}
 	r.deadline = time.Now()
 	if !l.expire(r, r.rev) || json.Unmarshal(<-east.out, &s) != nil ||
-		s.Bots != [4]bool{false, true} || s.Online != [4]bool{true, true} || s.FillMS < 4800 || r.game != nil {
-		t.Fatal("一次只能补一个空位，下一次再等 5 秒")
+		s.Bots != [4]bool{false, true} || s.Online != [4]bool{true, true} || s.FillMS < 2800 || s.FillMS > 3000 || r.game != nil {
+		t.Fatal("一次只能补一个空位，下一次再等 3 秒")
 	}
 	old, due := r.rev, r.deadline
 	reconnectAct(t, l, west, command{Type: "quick"})
@@ -175,8 +175,8 @@ func TestQuickRound(t *testing.T) {
 	g.Turn = 2
 	g.Players[2].Hand = []int{0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, red}
 	l.broadcast(r, false)
-	if s := reconnectView(t, east); s.TurnMS <= 0 || s.TurnMS > 1300 || len(s.Moves) != 0 {
-		t.Fatal("AI 应使用独立的短行牌时间")
+	if s := reconnectView(t, east); s.TurnMS < 1500 || s.TurnMS > 2000 || len(s.Moves) != 0 {
+		t.Fatal("AI 行牌应等待 1.6 至 2 秒")
 	}
 	advance()
 	var end snapshot
@@ -185,8 +185,8 @@ func TestQuickRound(t *testing.T) {
 		t.Fatal("结算时 AI 应已准备，且不能提前补离线真人")
 	}
 	reconnectAct(t, l, east, command{Type: "ready", Rev: end.Rev})
-	if r.game != nil || r.bots[1] || r.timer == nil || time.Until(r.deadline) <= 4*time.Second {
-		t.Fatal("真人点准备后空位重新等待 5 秒")
+	if left := time.Until(r.deadline); r.game != nil || r.bots[1] || r.timer == nil || left < 2800*time.Millisecond || left > 3*time.Second {
+		t.Fatal("真人点准备后空位重新等待 3 秒")
 	}
 	advance()
 	if s := reconnectView(t, east); s.Voice || s.Left != 59 || !s.Bots[1] || r.tokens[1] != "" {
@@ -222,6 +222,8 @@ func TestQuickClaimPrivacy(t *testing.T) {
 			if v := reconnectView(t, r.seats[1]); v.Game.Turn != 1 || v.TurnMS < 59000 || len(v.Moves) == 0 {
 				t.Fatal("响应本人应看到完整操作和时限")
 			}
+		} else if left := time.Until(r.deadline); left < 1050*time.Millisecond || left > 1150*time.Millisecond {
+			t.Fatal("AI 碰杠响应应等待 1.15 秒")
 		}
 	}
 }

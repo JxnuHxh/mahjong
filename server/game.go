@@ -25,14 +25,15 @@ type result struct {
 }
 
 type game struct {
-	Wall    []int     `json:"-"`
-	Players [4]player `json:"players"`
-	Turn    int       `json:"turn"`
-	Drawn   bool      `json:"drawn"`
-	Last    int       `json:"last"` // -1 表示当前没有弃牌
-	From    int       `json:"from"`
-	Claim   bool      `json:"claim"`
-	Result  *result   `json:"result"`
+	Wall       []int     `json:"-"`
+	Players    [4]player `json:"players"`
+	Turn       int       `json:"turn"`
+	Drawn      bool      `json:"drawn"`
+	Last       int       `json:"last"` // -1 表示当前没有弃牌
+	From       int       `json:"from"`
+	Claim      bool      `json:"claim"`
+	KongPoints [4]int    `json:"kongPoints"` // 本局暂记，流局清零
+	Result     *result   `json:"result"`
 }
 
 func newGame() *game {
@@ -118,6 +119,7 @@ func (g *game) play(seat int, m move) bool {
 		p.River = append(p.River, m.Tile)
 		g.Last, g.From, g.Drawn = m.Tile, seat, false
 		if len(g.Wall) == 0 {
+			g.KongPoints = [4]int{}
 			g.Result = &result{Winner: -1}
 			return true
 		}
@@ -142,21 +144,34 @@ func (g *game) play(seat int, m move) bool {
 			p.remove(m.Tile, 2)
 		} else {
 			p.remove(m.Tile, 3)
+			g.KongPoints[g.From] -= 3
+			g.KongPoints[seat] += 3
 			g.draw(seat, true)
 		}
 	case "anGang":
 		p.remove(m.Tile, 4)
 		p.Melds = append(p.Melds, m)
+		collectFromOthers(&g.KongPoints, seat, 2)
 		g.draw(seat, true)
 	case "buGang":
 		p.remove(m.Tile, 1)
 		i := slices.Index(p.Melds, move{"peng", m.Tile})
 		p.Melds[i] = m
+		collectFromOthers(&g.KongPoints, seat, 1)
 		g.draw(seat, true)
 	case "hu":
 		g.settle(seat)
 	}
 	return true
+}
+
+func collectFromOthers(points *[4]int, seat, amount int) {
+	for i := range points {
+		if i != seat {
+			points[i] -= amount
+			points[seat] += amount
+		}
+	}
 }
 
 func (g *game) settle(winner int) {
@@ -166,18 +181,13 @@ func (g *game) settle(winner int) {
 		n = 4
 	}
 	n = min(n, len(g.Wall))
-	r := &result{Winner: winner, Hand: hand, Codes: g.Wall[:n]}
+	r := &result{Winner: winner, Hand: hand, Codes: g.Wall[:n], Points: g.KongPoints}
 	g.Wall = g.Wall[n:]
 	for _, tile := range r.Codes {
 		if tile == red || tile%9 == 0 || tile%9 == 4 || tile%9 == 8 {
 			r.Hits++
 		}
 	}
-	for i := range r.Points {
-		if i != winner {
-			r.Points[i] = -(1 + r.Hits)
-			r.Points[winner] += 1 + r.Hits
-		}
-	}
+	collectFromOthers(&r.Points, winner, 1+r.Hits)
 	g.Result = r
 }

@@ -21,7 +21,7 @@ import (
 )
 
 const turnLimit = time.Minute
-const fillInterval = 5 * time.Second
+const fillInterval = 3 * time.Second
 
 type command struct {
 	Type  string `json:"type"`
@@ -169,9 +169,9 @@ func (l *lobby) broadcast(r *room, automatic bool) {
 		delay := turnLimit
 		if r.bots[r.game.Turn] {
 			// 给落牌和报牌留出时间，碰杠选择稍快一些。
-			delay = time.Duration(1000+rand.IntN(301)) * time.Millisecond
+			delay = time.Duration(1600+rand.IntN(401)) * time.Millisecond
 			if r.game.Claim {
-				delay = 780 * time.Millisecond
+				delay = 1150 * time.Millisecond
 			}
 		}
 		r.deadline = time.Now().Add(delay)

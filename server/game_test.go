@@ -75,7 +75,7 @@ func TestClaim(t *testing.T) {
 			t.Fatal("弃牌或抢碰校验不正确")
 		}
 		if action == "pass" {
-			if !g.play(2, move{"pass", 0}) || g.Turn != 1 || g.Players[1].Hand[0] != 3 || len(g.Players[0].River) != 1 {
+			if !g.play(2, move{"pass", 0}) || g.Turn != 1 || g.Players[1].Hand[0] != 3 || len(g.Players[0].River) != 1 || g.KongPoints != [4]int{} {
 				t.Fatal("过牌后应由下家摸牌")
 			}
 			continue
@@ -83,28 +83,72 @@ func TestClaim(t *testing.T) {
 		if !g.play(2, move{action, 5}) || g.Claim || len(g.Players[0].River) != 0 || len(g.Players[2].Melds) != 1 {
 			t.Fatalf("吃进弃牌失败 %s", action)
 		}
-		if action == "peng" && (g.Drawn || !slices.Equal(g.Players[2].Hand, []int{5, 6}) || g.play(2, move{"buGang", 5})) {
+		if action == "peng" && (g.Drawn || !slices.Equal(g.Players[2].Hand, []int{5, 6}) || g.play(2, move{"buGang", 5}) || g.KongPoints != [4]int{}) {
 			t.Fatal("碰后应直接出牌")
 		}
 		if action == "gang" && (!g.Drawn || !slices.Equal(g.Players[2].Hand, []int{6, 7})) {
 			t.Fatal("明杠后应从尾部补牌")
 		}
+		if action == "gang" && g.KongPoints != [4]int{-3, 0, 3, 0} {
+			t.Fatalf("明杠应只向出牌者收三分，实际 %v", g.KongPoints)
+		}
 	}
 }
 
 func TestKongWin(t *testing.T) {
-	for _, kind := range []string{"anGang", "buGang"} {
+	for _, tc := range []struct {
+		kind string
+		want [4]int
+	}{
+		{"gang", [4]int{18, -5, -8, -5}},
+		{"anGang", [4]int{21, -7, -7, -7}},
+		{"buGang", [4]int{18, -6, -6, -6}},
+	} {
 		g := game{Drawn: true, Wall: []int{0, 4, 9, red, 2, 1, 22}}
 		p := &g.Players[0]
 		p.Hand = []int{1, 2, 3, 10, 11, 12, 18, 19, 20, 22, 7}
-		if kind == "anGang" {
+		switch tc.kind {
+		case "gang":
+			g.Claim, g.Drawn, g.From, g.Last = true, false, 2, 7
+			g.Players[2].River = []int{7}
+			p.Hand = append(p.Hand, 7, 7)
+		case "anGang":
 			p.Hand = append(p.Hand, 7, 7, 7)
-		} else {
+		case "buGang":
 			p.Melds = []move{{"peng", 7}}
 		}
-		if !g.play(0, move{kind, 7}) || !g.play(0, move{"hu", 0}) ||
-			g.Result.Hits != 4 || len(p.Melds) != 1 || p.Melds[0].Type != kind {
-			t.Fatalf("%s 杠上开花失败", kind)
+		if !g.play(0, move{tc.kind, 7}) || !g.play(0, move{"hu", 0}) ||
+			g.Result.Hits != 4 || len(p.Melds) != 1 || p.Melds[0].Type != tc.kind {
+			t.Fatalf("%s 杠上开花失败", tc.kind)
+		}
+		if g.Result.Points != tc.want {
+			t.Errorf("%s 杠上开花中四码，得分 %v，期望 %v", tc.kind, g.Result.Points, tc.want)
+		}
+	}
+}
+
+func TestKongsBeforeSettlement(t *testing.T) {
+	for _, draw := range []bool{false, true} {
+		g := game{Drawn: true, Wall: []int{6, 0, 4, 10, 11, 12, 14, 17, 16}}
+		if draw {
+			g.Wall = g.Wall[7:]
+		}
+		g.Players[0].Hand = []int{5}
+		g.Players[2].Hand = []int{5, 5, 5, 7, 7, 7, 7, 8, 9, 10, 11, 12, 13}
+		g.Players[3].Hand = []int{0, 1, 2, 9, 10, 11, 18, 19, 20, 22, 23, 24, 6}
+		if !g.play(0, move{"discard", 5}) || !g.play(2, move{"gang", 5}) ||
+			g.play(2, move{"gang", 5}) || !g.play(2, move{"anGang", 7}) {
+			t.Fatal("先明杠再暗杠，应拒绝重复操作并可继续行牌")
+		}
+		if g.KongPoints != [4]int{-5, -2, 9, -2} || !g.play(2, move{"discard", 17}) {
+			t.Fatalf("连杠后应累计暂记杠分并允许出牌，实际 %v", g.KongPoints)
+		}
+		if draw {
+			if g.Result == nil || g.Result.Winner != -1 || g.Result.Points != [4]int{} || g.KongPoints != [4]int{} {
+				t.Fatalf("流局应取消所有杠分，实际 %+v", g.Result)
+			}
+		} else if !g.play(3, move{"hu", 0}) || g.Result.Hits != 2 || g.Result.Points != [4]int{-8, -5, 6, 7} {
+			t.Fatalf("西家连杠后北家自摸中两码，错误结算 %+v", g.Result)
 		}
 	}
 }

@@ -23,6 +23,7 @@ final class TableView extends View {
     private static final int MUTED = 0xffa6cfca, DARK = 0xff052b30, SEA = 0xff10685d;
     private static final String[] WIND = {"东", "南", "西", "北"};
     private static final String[] SUIT = {"万", "筒", "条"};
+    private static final int FILL_SECONDS = 3;
     private static final JSONArray EMPTY = new JSONArray();
     private final MainActivity host;
     private final Runnable stopMic;
@@ -216,6 +217,7 @@ final class TableView extends View {
     private static String meldName(String type) {
         return switch (type) {
             case "peng" -> "碰";
+            case "gang" -> "明杠";
             case "anGang" -> "暗杠";
             case "buGang" -> "补杠";
             default -> "杠";
@@ -313,11 +315,12 @@ final class TableView extends View {
                     button(c, "返回原桌  " + room, 330, 550, 344, 76, GOLD, () -> host.enter(room));
                 button(c, "快速开局", 950, 419, 460, 86, GOLD, host::quick);
                 box(c, 950, 490, 370, 40, 20, 0xe7052234);
-                text(c, "优先匹配真人  ·  每 5 秒补 1 名 AI", 950, 490, 22, WHITE, false);
+                text(c, "优先匹配真人  ·  每 " + FILL_SECONDS + " 秒补 1 名 AI", 950, 490, 22, WHITE, false);
                 button(c, "创建房间", 830, 564, 220, 78, JADE, () -> host.enter(""));
                 button(c, "加入房间", 1070, 564, 220, 78, SEA, host::askRoom);
             }
-            text(c, "有中买四码  ·  无中买六码  ·  一五九和红中算码", 950, 647, 19, MUTED, false);
+            text(c, "有中买四码  ·  无中买六码  ·  一五九和红中算码", 950, 638, 19, MUTED, false);
+            text(c, "明杠出牌者付 3  ·  暗杠每家 2  ·  补杠每家 1  ·  流局清零", 950, 672, 18, MUTED, false);
             return;
         }
         int n = 0;
@@ -352,14 +355,15 @@ final class TableView extends View {
         text(c, "快速开局", 950, 98, 46, WHITE, true);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(10);
-        for (int i = 0; i < 5; i++) {
+        float step = 360f / FILL_SECONDS;
+        for (int i = 0; i < FILL_SECONDS; i++) {
             paint.setColor(i < sec ? JADE : 0x5539bba4);
-            c.drawArc(869, 156, 1031, 318, i*72-87, 66, false, paint);
+            c.drawArc(869, 156, 1031, 318, i*step-87, step-6, false, paint);
         }
         paint.setStyle(Paint.Style.FILL);
         text(c, sec > 0 ? sec + " 秒" : "···", 950, 235, 54, GOLD, true);
         text(c, sec > 0 ? "倒计时结束后，1 名 AI 入座" : "正在安排入座", 950, 363, 25, WHITE, true);
-        int remaining = sec + 5 * (3 - occupied);
+        int remaining = sec + FILL_SECONDS * (3 - occupied);
         String eta = remaining > 0 ? "    预计 " + remaining + " 秒后开局" : "";
         text(c, "正在匹配  " + occupied + " / 4" + eta, 950, 564, 24, WHITE, true);
         if (sec > 0) postInvalidateDelayed(left - (sec-1)*1000L);
@@ -478,7 +482,11 @@ final class TableView extends View {
                     for (int k = -1; k <= 1; k++) box(c, x-43+k*6, y+16, 4, k == 0 ? 18 : 10, 2, JADE);
                 }
             }
-            text(c, WIND[seat] + (seat == 0 ? "庄" : "") + " · " + info, x+27, y-1, 21, active ? DARK : WHITE, true);
+            int kong = list(g, "kongPoints").optInt(seat);
+            text(c, WIND[seat] + (seat == 0 ? "庄" : "") + " · " + info,
+                    x+27, y-(kong == 0 ? 1 : 11), kong == 0 ? 21 : 19, active ? DARK : WHITE, true);
+            if (kong != 0) text(c, "杠分 " + signed(kong), x+27, y+12, 17,
+                    active ? DARK : kong > 0 ? GOLD : 0xffffb4a5, true);
             JSONArray melds = list(p, "melds");
             if (i != 0) {
                 for (int k = 0; k < melds.length(); k++) {
@@ -554,7 +562,7 @@ final class TableView extends View {
             String label = switch (type) {
                 case "pass" -> "过";
                 case "peng" -> "碰 " + name(tile);
-                case "gang" -> "杠 " + name(tile);
+                case "gang" -> "明杠 " + name(tile);
                 case "hu" -> "自摸胡";
                 case "anGang" -> "暗杠 " + name(tile);
                 case "buGang" -> "补杠 " + name(tile);
@@ -673,6 +681,10 @@ final class TableView extends View {
         }
     }
 
+    private static String signed(int value) {
+        return (value > 0 ? "+" : "") + value;
+    }
+
     private void score(Canvas c, JSONObject g, JSONObject r) {
         int winner = r.optInt("winner");
         int me = state.optInt("seat");
@@ -680,7 +692,7 @@ final class TableView extends View {
         String title = draw ? "流局" : (winner == me ? "你" : WIND[winner] + "家" + (bot(winner) ? " AI " : "")) + "自摸胡牌";
         text(c, title, 640, 72, 47, GOLD, true);
         if (draw) {
-            text(c, "牌墙已空，本局不计分", 640, 269, 30, MUTED, false);
+            text(c, "牌墙已空，本局不计分，杠分已清零", 640, 269, 30, MUTED, false);
         } else {
             JSONArray hand = list(r, "hand");
             JSONArray melds = list(g.optJSONArray("players").optJSONObject(winner), "melds");
@@ -712,17 +724,19 @@ final class TableView extends View {
             }
             boolean revealed = elapsed >= 300 + codes.length()*110;
             String summary = "买 " + codes.length() + " 码     " +
-                    (revealed ? "中 " + hit + " 码     每家付 " + (hit+1) + " 分" : "正在翻码…");
+                    (revealed ? "中 " + hit + " 码     自摸每家付 " + (hit+1) + " 分" : "正在翻码…");
             text(c, summary, 640, 254, 26, WHITE, true);
             if (!revealed) return;
         }
         for (int i = 0; i < 4; i++) {
             int value = r.optJSONArray("points").optInt(i);
+            int kong = list(g, "kongPoints").optInt(i);
             int cx = 304+i*224;
-            box(c, cx, 491, 204, 116, 20, i == me ? SEA : DARK);
-            Avatar.draw(c, i, cx-65, 466, 20);
-            text(c, WIND[i] + "家" + (i == me ? " · 我" : bot(i) ? " · AI" : ""), cx+15, 466, 22, WHITE, false);
-            text(c, (value>0 ? "+" : "") + value, cx, 510, 37, value>0 ? GOLD : MUTED, true);
+            box(c, cx, 500, 204, 144, 20, i == me ? SEA : DARK);
+            Avatar.draw(c, i, cx-65, 458, 20);
+            text(c, WIND[i] + "家" + (i == me ? " · 我" : bot(i) ? " · AI" : ""), cx+15, 458, 22, WHITE, false);
+            text(c, signed(value), cx, 502, 37, value>0 ? GOLD : MUTED, true);
+            if (!draw) text(c, "自摸 " + signed(value-kong) + "   杠分 " + signed(kong), cx, 545, 19, WHITE, false);
         }
         int n = 0, online = 0;
         JSONArray ready = state.optJSONArray("ready");
