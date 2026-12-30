@@ -75,7 +75,7 @@ Android 发送 `quick` 时附带本机新生成的随机 `token`（32 位十六�
 
 ```sh
 # 最近 20 局的开局时间、局号、房号和快速场标记
-journalctl -u hz-mahjong-voice.service --no-pager -o cat -g ' event=start ' -n 20
+journalctl -u hz-mahjong-voice.service --no-pager -o cat -g ' event=start ' | tail -n 20
 
 # 把示例编号换成上一条命令里 round 后的值
 journalctl -u hz-mahjong-voice.service --no-pager -o cat -g 'round=0123456789abcdef '
