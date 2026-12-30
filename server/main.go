@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -40,6 +41,8 @@ type chatMessage struct {
 
 type room struct {
 	id       string
+	roundID  string
+	logSeq   int
 	quick    bool
 	bots     [4]bool
 	seats    [4]*client
@@ -56,6 +59,7 @@ type room struct {
 
 type client struct {
 	conn    *websocket.Conn
+	cause   atomic.Pointer[string]
 	out     chan []byte
 	voice   chan []byte
 	voiceAt time.Time
@@ -71,6 +75,7 @@ type lobby struct {
 
 type snapshot struct {
 	Room         string        `json:"room"`
+	RoundID      string        `json:"roundId"`
 	Quick        bool          `json:"quick,omitempty"`
 	Bots         [4]bool       `json:"bots"`
 	FillMS       int64         `json:"fillMs,omitempty"`
@@ -116,6 +121,9 @@ func (r *room) nextRound() {
 	r.ready = [4]bool{}
 	r.history = nil
 	r.game = nil
+	if r.seats != [4]*client{} {
+		r.beginRound()
+	}
 }
 
 func (c *client) send(v any) {
@@ -127,7 +135,7 @@ func (c *client) send(v any) {
 	select {
 	case c.out <- data:
 	default:
-		c.conn.Close()
+		c.stop("queue_full")
 	}
 }
 
@@ -159,11 +167,13 @@ func (l *lobby) broadcast(r *room, automatic bool) {
 	}
 	r.rev++
 	if !r.playing() && r.seats == [4]*client{} {
+		r.logf("close")
 		delete(l.rooms, r.id)
 		return
 	}
 	if r.game == nil && r.openSeat() < 0 {
 		r.game = newGame()
+		r.logDeal()
 	}
 	switch {
 	case r.playing():
@@ -201,7 +211,7 @@ func (l *lobby) broadcast(r *room, automatic bool) {
 
 // 离线和重连只同步座位状态，不能推进牌局版本或刷新倒计时。
 func (r *room) notify(automatic bool, resumed *client) {
-	s := snapshot{Room: r.id, Quick: r.quick, Bots: r.bots, Rev: r.rev, Ready: r.ready, Auto: automatic}
+	s := snapshot{Room: r.id, RoundID: r.roundID, Quick: r.quick, Bots: r.bots, Rev: r.rev, Ready: r.ready, Auto: automatic}
 	ms := max(1, (time.Until(r.deadline) + time.Millisecond - 1).Milliseconds())
 	if r.quick && r.game == nil {
 		s.FillMS = ms
@@ -263,28 +273,36 @@ func (l *lobby) expire(r *room, rev int) bool {
 		r.bots[i] = true
 		r.tokens[i] = ""
 		r.deadline = time.Time{}
+		r.logf("fill seat=%s source=ai", wind[i])
 		l.broadcast(r, false)
 		return true
 	}
 	bot := r.bots[g.Turn]
+	source := "timeout"
 	m := move{Type: "pass"}
 	if bot {
+		source = "ai"
 		m = g.botMove()
 	} else if !g.Claim {
 		hand := g.Players[g.Turn].Hand
 		m = move{"discard", hand[rand.IntN(len(hand))]}
 	}
-	if !g.play(g.Turn, m) {
+	if !r.play(g.Turn, m, source) {
 		return false
 	}
 	l.broadcast(r, !bot)
 	return true
 }
 
-func (l *lobby) act(c *client, cmd command) string {
+func (l *lobby) act(c *client, cmd command) (failure string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	r := c.room
+	defer func() {
+		if failure != "" {
+			r.logReject(c, cmd, failure)
+		}
+	}()
 	if r == nil {
 		switch cmd.Type {
 		case "resume":
@@ -306,10 +324,12 @@ func (l *lobby) act(c *client, cmd command) string {
 				return "原牌局已结束或座位已失效"
 			}
 			// 旧连接的心跳可能尚未超时，换线时只保留一条有效连接。
-			if old := r.seats[i]; old != nil && old.conn != nil {
+			old := r.seats[i]
+			if old != nil && old.conn != nil {
 				old.conn.Close()
 			}
 			r.seats[i], c.room, c.seat = c, r, i
+			r.logf("resume seat=%s replaced=%t", wind[i], old != nil)
 			r.notify(false, c)
 			return ""
 		case "quick", "create":
@@ -321,6 +341,7 @@ func (l *lobby) act(c *client, cmd command) string {
 				}
 				for _, candidate := range l.rooms {
 					if cmd.Token != "" && slices.Contains(candidate.tokens[:], cmd.Token) {
+						r = candidate // 拒绝记录归原桌，与遍历到的候选桌无关。
 						return "请勿重复匹配"
 					}
 					if candidate.quick && candidate.game == nil && (r == nil || candidate.deadline.Before(r.deadline)) {
@@ -338,6 +359,7 @@ func (l *lobby) act(c *client, cmd command) string {
 				id := fmt.Sprint(100000 + rand.IntN(900000))
 				if l.rooms[id] == nil {
 					r = &room{id: id, quick: cmd.Type == "quick"}
+					r.beginRound()
 					l.rooms[id] = r
 					break
 				}
@@ -371,6 +393,7 @@ func (l *lobby) act(c *client, cmd command) string {
 		}
 		r.lastChat[i] = time.Time{}
 		r.seats[i], c.room, c.seat = c, r, i
+		r.logf("join seat=%s", wind[i])
 	} else if r.seats[c.seat] != c {
 		return "连接已被替换"
 	} else if cmd.Type == "cancel" && r.quick {
@@ -379,6 +402,7 @@ func (l *lobby) act(c *client, cmd command) string {
 			return "牌局已经开始，请从桌内暂离"
 		}
 		r.seats[c.seat], r.tokens[c.seat], c.room = nil, "", nil
+		r.logf("cancel seat=%s", wind[c.seat])
 		c.send(map[string]string{"type": "canceled", "room": r.id})
 	} else if r.game == nil {
 		return "请等待四人入座"
@@ -402,15 +426,16 @@ func (l *lobby) act(c *client, cmd command) string {
 			}
 		}
 		return "" // 聊天不改变行牌版本。
-	} else if cmd.Type == "ready" && r.game.Result != nil {
+	} else if cmd.Type == "ready" {
 		// 四人可以同时根据同一个结算快照准备。
-		if cmd.Rev < r.endRev || cmd.Rev > r.rev {
+		if r.game.Result == nil || cmd.Rev < r.endRev || cmd.Rev > r.rev {
 			return "准备消息已过期"
 		}
 		if r.ready[c.seat] {
 			return "已准备"
 		}
 		r.ready[c.seat] = true
+		r.logf("ready seat=%s", wind[c.seat])
 		r.nextRound()
 	} else {
 		if l.expire(r, r.rev) {
@@ -422,7 +447,7 @@ func (l *lobby) act(c *client, cmd command) string {
 		} else if cmd.Type != "pass" && cmd.Type != "hu" {
 			return "缺少牌值"
 		}
-		if cmd.Rev != r.rev || !r.game.play(c.seat, m) {
+		if cmd.Rev != r.rev || !r.play(c.seat, m, "player") {
 			return "当前不能这样操作"
 		}
 	}
@@ -435,14 +460,23 @@ func (l *lobby) leave(c *client) {
 	defer l.mu.Unlock()
 	close(c.out)
 	r := c.room
+	reason := "closed"
+	if cause := c.cause.Load(); cause != nil {
+		reason = *cause
+	}
+	if r == nil && reason != "closed" {
+		r.logf("disconnect seat=- reason=%s", reason)
+	}
 	if r == nil || r.seats[c.seat] != c {
 		return
 	}
 	r.seats[c.seat] = nil
 	if r.playing() {
+		r.logf("disconnect seat=%s reason=%s", wind[c.seat], reason)
 		r.notify(false, nil)
 		return
 	}
+	r.logf("leave seat=%s reason=%s", wind[c.seat], reason)
 	r.tokens[c.seat] = ""
 	r.lastChat[c.seat] = time.Time{}
 	r.ready[c.seat] = false
@@ -484,6 +518,13 @@ func (l *lobby) relayVoice(c *client, frame []byte) {
 	}
 }
 
+// 读写协程会先后感知断线，只保留第一个原因，由 leave 在房间锁内记录。
+func (c *client) stop(reason string) {
+	if c.cause.CompareAndSwap(nil, &reason) {
+		c.conn.Close()
+	}
+}
+
 func (c *client) writeLoop() {
 	defer c.conn.Close()
 	ticker := time.NewTicker(25 * time.Second)
@@ -503,7 +544,8 @@ func (c *client) writeLoop() {
 			kind = websocket.PingMessage
 		}
 		c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if c.conn.WriteMessage(kind, data) != nil {
+		if err := c.conn.WriteMessage(kind, data); err != nil {
+			c.stop(networkReason("write", err))
 			return
 		}
 	}
@@ -527,6 +569,7 @@ func (l *lobby) serve(w http.ResponseWriter, r *http.Request) {
 	up := websocket.Upgrader{CheckOrigin: previewOrigin, HandshakeTimeout: 5 * time.Second}
 	conn, err := up.Upgrade(w, r, nil)
 	if err != nil {
+		log.Print("event=reject request=upgrade reason=handshake_failed")
 		return
 	}
 	c := &client{conn: conn, out: make(chan []byte, 16)}
@@ -542,6 +585,7 @@ func (l *lobby) serve(w http.ResponseWriter, r *http.Request) {
 	for {
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
+			c.stop(networkReason("read", err))
 			return
 		}
 		if kind == websocket.BinaryMessage {
@@ -550,6 +594,7 @@ func (l *lobby) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		var cmd command
 		if json.Unmarshal(data, &cmd) != nil {
+			c.stop("invalid_json")
 			return
 		}
 		if msg := l.act(c, cmd); msg != "" {
@@ -559,6 +604,7 @@ func (l *lobby) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	addr := flag.String("addr", "127.0.0.1:18080", "HTTP 和 WebSocket 监听地址")
 	cert := flag.String("cert", "", "TLS 证书链文件")
 	key := flag.String("key", "", "TLS 私钥文件")

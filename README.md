@@ -67,6 +67,27 @@ go run . -addr 127.0.0.1:18080
 
 Android 发送 `quick` 时附带本机新生成的随机 `token`（32 位十六进制字符串）。若尚未收到房号就断线，可仅凭这个令牌发送 `resume` 返回已开局的快速场。好友房始终需要房号。等待时发送 `{"type":"cancel"}`，收到包含房号的 `canceled` 回执后退出。若先开局则保留原座，可从牌桌暂离。
 
+### 按牌局编号查日志
+
+服务端向标准错误输出单行日志，部署后由 systemd 保存。房间从等候阶段就有局号，快照的 `roundId` 对应日志中的 `round`。重连沿用原号，同房再来一局会换号。只统计真正发牌的局时，查 `event=start`。
+
+在服务器上先按时间和房号找局号，再用完整的 16 位局号查整局。以下命令适用于加密服务。
+
+```sh
+# 最近 20 局的开局时间、局号、房号和快速场标记
+journalctl -u hz-mahjong-voice.service --no-pager -o cat -g ' event=start ' -n 20
+
+# 把示例编号换成上一条命令里 round 后的值
+journalctl -u hz-mahjong-voice.service --no-pager -o cat -g 'round=0123456789abcdef '
+```
+
+- `seq` 是局内顺序。四条 `deal` 各记 13 张，庄家首摸单记为 `draw`。杠后补牌带 `afterKong=true`。
+- `source` 区分真人 `player`、AI `ai` 和超时 `timeout`。`claim` 标出等待响应的座位，`from` 标出原出牌者。`reject` 是被拒绝的请求，不计入有效牌步。
+- `disconnect` 表示局中断线保座，`resume` 表示回桌，`leave` 表示离座。网络原因只记分类或 WebSocket 关闭码。
+- `end` 记录自摸或流局、胡牌类型、买码和中码。杠分 `kong` 和最终净得分 `points` 都按东、南、西、北排列，流局清零。
+
+日志包含四家手牌，仅供有权限的运维人员排查。不会记录聊天正文、语音、回桌凭证或未摸的牌墙。能查到的历史取决于系统日志保留期，若 `seq` 缺号应先检查日志是否已轮转或限流。
+
 ### 加密连接和同桌语音
 
 服务端直接提供 TLS 时，使用与客户端访问地址匹配的证书和私钥。所有玩家应连接同一服务实例。Linux 部署示例见 `server/hz-mahjong-voice.service`。

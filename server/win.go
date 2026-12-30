@@ -76,20 +76,22 @@ func (g *game) waits(seat int) ([]int, map[int][]int) {
 	return nil, after
 }
 
+func sevenPairs(c counts) bool {
+	odd := 0
+	for _, n := range c[:red] {
+		odd += n % 2
+	}
+	return odd <= c[red]
+}
+
 // 每副已碰、杠的牌都占一个面子，七对只允许门清。
 func canWin(hand []int, open int) bool {
 	if len(hand) != 14-3*open {
 		return false
 	}
 	c := countTiles(hand)
-	if open == 0 {
-		odd := 0
-		for _, n := range c[:red] {
-			odd += n % 2
-		}
-		if odd <= c[red] {
-			return true
-		}
+	if open == 0 && sevenPairs(c) {
+		return true
 	}
 	for t, n := range c {
 		if n == 0 {
