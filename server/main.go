@@ -21,6 +21,7 @@ import (
 )
 
 const turnLimit = time.Minute
+const fillInterval = 5 * time.Second
 
 type command struct {
 	Type  string `json:"type"`
@@ -39,6 +40,8 @@ type chatMessage struct {
 
 type room struct {
 	id       string
+	quick    bool
+	bots     [4]bool
 	seats    [4]*client
 	tokens   [4]string
 	lastChat [4]time.Time
@@ -68,6 +71,9 @@ type lobby struct {
 
 type snapshot struct {
 	Room    string        `json:"room"`
+	Quick   bool          `json:"quick,omitempty"`
+	Bots    [4]bool       `json:"bots"`
+	FillMS  int64         `json:"fillMs,omitempty"`
 	Token   string        `json:"token,omitempty"`
 	History []chatMessage `json:"history,omitempty"`
 	Rev     int           `json:"rev"`
@@ -88,6 +94,16 @@ func (r *room) playing() bool {
 	return r.game != nil && r.game.Result == nil
 }
 
+// AI 只占座位，不创建虚拟连接。对局期间掉线的真人仍保留原座。
+func (r *room) openSeat() int {
+	for i, c := range r.seats {
+		if c == nil && !r.bots[i] {
+			return i
+		}
+	}
+	return -1
+}
+
 // 结算后只等仍在桌上的玩家。缺人时回房等待，满员时再发牌。
 func (r *room) nextRound() {
 	for i, c := range r.seats {
@@ -98,9 +114,6 @@ func (r *room) nextRound() {
 	r.ready = [4]bool{}
 	r.history = nil
 	r.game = nil
-	if !slices.Contains(r.seats[:], nil) {
-		r.game = newGame()
-	}
 }
 
 func (c *client) send(v any) {
@@ -136,39 +149,69 @@ func (g *game) view(seat int) game {
 	return v
 }
 
-// 持有大厅锁时，每个有效的牌局变更只启动一次计时。聊天和无效请求不经过这里。
+// 每桌只用一个计时器，依次负责等候补位、AI 行牌或真人超时。
 func (l *lobby) broadcast(r *room, automatic bool) {
 	if r.timer != nil {
 		r.timer.Stop()
 		r.timer = nil
 	}
 	r.rev++
-	if r.playing() {
+	if !r.playing() && r.seats == [4]*client{} {
+		delete(l.rooms, r.id)
+		return
+	}
+	if r.game == nil && r.openSeat() < 0 {
+		r.game = newGame()
+	}
+	switch {
+	case r.playing():
 		r.endRev = 0
+		delay := turnLimit
+		if r.bots[r.game.Turn] {
+			// 给落牌和报牌留出时间，碰杠选择稍快一些。
+			delay = time.Duration(1000+rand.IntN(301)) * time.Millisecond
+			if r.game.Claim {
+				delay = 780 * time.Millisecond
+			}
+		}
+		r.deadline = time.Now().Add(delay)
+	case r.quick && r.game == nil:
+		// 真人加入、离开都沿用原补位时间。
+		if r.deadline.IsZero() {
+			r.deadline = time.Now().Add(fillInterval)
+		}
+	default:
+		r.deadline = time.Time{}
+		if r.game != nil && r.endRev == 0 {
+			r.endRev = r.rev
+		}
+	}
+	if !r.deadline.IsZero() {
 		rev := r.rev
-		r.deadline = time.Now().Add(turnLimit)
-		r.timer = time.AfterFunc(turnLimit, func() {
+		r.timer = time.AfterFunc(time.Until(r.deadline), func() {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.expire(r, rev)
 		})
-	} else if r.seats == [4]*client{} {
-		delete(l.rooms, r.id)
-		return
-	} else if r.game != nil && r.endRev == 0 {
-		r.endRev = r.rev
 	}
 	r.notify(automatic, nil)
 }
 
 // 离线和重连只同步座位状态，不能推进牌局版本或刷新倒计时。
 func (r *room) notify(automatic bool, resumed *client) {
-	s := snapshot{Room: r.id, Rev: r.rev, Ready: r.ready, Auto: automatic}
-	if r.playing() {
-		s.TurnMS = max(1, (time.Until(r.deadline) + time.Millisecond - 1).Milliseconds())
+	s := snapshot{Room: r.id, Quick: r.quick, Bots: r.bots, Rev: r.rev, Ready: r.ready, Auto: automatic}
+	ms := max(1, (time.Until(r.deadline) + time.Millisecond - 1).Milliseconds())
+	if r.quick && r.game == nil {
+		s.FillMS = ms
 	}
+	humans := 0
 	for i, c := range r.seats {
-		s.Online[i] = c != nil
+		s.Online[i] = c != nil || r.bots[i]
+		if !r.bots[i] {
+			humans++
+		} else if r.game != nil && r.game.Result != nil {
+			s.Ready[i] = true
+		}
 		if r.game != nil {
 			s.Counts[i] = len(r.game.Players[i].Hand)
 		}
@@ -178,16 +221,22 @@ func (r *room) notify(automatic bool, resumed *client) {
 			continue
 		}
 		s.Seat = i
-		s.Voice = c.voice != nil && r.playing()
+		s.Voice = c.voice != nil && r.playing() && humans > 1
 		s.History = nil
 		if c == resumed {
 			s.History = r.history
 		}
-		if r.playing() {
+		// 最后一席到齐时连接可能中断，等候快照先给本人回桌凭证。
+		if r.playing() || r.quick && r.game == nil {
 			s.Token = r.tokens[i]
 		}
 		if r.game != nil {
 			view := r.game.view(i)
+			// 快速场的碰杠响应者已隐藏，时限也不能暴露是 AI 还是真人。
+			s.TurnMS = 0
+			if r.playing() && (!r.quick || view.Turn >= 0) {
+				s.TurnMS = ms
+			}
 			s.Game = &view
 			s.Left = len(r.game.Wall)
 			s.Hand = r.game.Players[i].Hand
@@ -203,15 +252,29 @@ func (l *lobby) expire(r *room, rev int) bool {
 		return false
 	}
 	g := r.game
+	if g == nil {
+		i := r.openSeat()
+		if !r.quick || i < 0 {
+			return false
+		}
+		r.bots[i] = true
+		r.tokens[i] = ""
+		r.deadline = time.Time{}
+		l.broadcast(r, false)
+		return true
+	}
+	bot := r.bots[g.Turn]
 	m := move{Type: "pass"}
-	if !g.Claim {
+	if bot {
+		m = g.botMove()
+	} else if !g.Claim {
 		hand := g.Players[g.Turn].Hand
 		m = move{"discard", hand[rand.IntN(len(hand))]}
 	}
 	if !g.play(g.Turn, m) {
 		return false
 	}
-	l.broadcast(r, true)
+	l.broadcast(r, !bot)
 	return true
 }
 
@@ -223,6 +286,15 @@ func (l *lobby) act(c *client, cmd command) string {
 		switch cmd.Type {
 		case "resume":
 			r = l.rooms[cmd.Room]
+			// 最后一位真人可能在收到房号前就已经开局。
+			if cmd.Room == "" && cmd.Token != "" {
+				for _, candidate := range l.rooms {
+					if candidate.quick && slices.Contains(candidate.tokens[:], cmd.Token) {
+						r = candidate
+						break
+					}
+				}
+			}
 			if r == nil || !r.playing() || cmd.Token == "" {
 				return "原牌局已结束或座位已失效"
 			}
@@ -237,27 +309,45 @@ func (l *lobby) act(c *client, cmd command) string {
 			r.seats[i], c.room, c.seat = c, r, i
 			r.notify(false, c)
 			return ""
-		case "create":
+		case "quick", "create":
+			if cmd.Type == "quick" {
+				if cmd.Token != "" {
+					if key, err := hex.DecodeString(cmd.Token); err != nil || len(key) != 16 {
+						return "匹配凭证无效"
+					}
+				}
+				for _, candidate := range l.rooms {
+					if cmd.Token != "" && slices.Contains(candidate.tokens[:], cmd.Token) {
+						return "请勿重复匹配"
+					}
+					if candidate.quick && candidate.game == nil && (r == nil || candidate.deadline.Before(r.deadline)) {
+						r = candidate
+					}
+				}
+				if r != nil {
+					break
+				}
+			}
 			if len(l.rooms) >= 1000 {
 				return "房间已满，请稍后再试"
 			}
 			for {
 				id := fmt.Sprint(100000 + rand.IntN(900000))
 				if l.rooms[id] == nil {
-					r = &room{id: id}
+					r = &room{id: id, quick: cmd.Type == "quick"}
 					l.rooms[id] = r
 					break
 				}
 			}
 		case "join":
 			r = l.rooms[cmd.Room]
-			if r == nil {
+			if r == nil || r.quick {
 				return "房间不存在"
 			}
 		default:
 			return "请先进入房间"
 		}
-		i := slices.Index(r.seats[:], nil)
+		i := r.openSeat()
 		if i < 0 {
 			return "房间已满"
 		}
@@ -267,17 +357,26 @@ func (l *lobby) act(c *client, cmd command) string {
 		if r.game != nil {
 			return "上一局正在结算，请稍后加入"
 		}
-		var key [16]byte
-		if _, err := secure.Read(key[:]); err != nil {
-			return "暂时无法入座"
+		if r.quick && cmd.Token != "" {
+			r.tokens[i] = cmd.Token
+		} else {
+			var key [16]byte
+			if _, err := secure.Read(key[:]); err != nil {
+				return "暂时无法入座"
+			}
+			r.tokens[i] = hex.EncodeToString(key[:])
 		}
-		r.tokens[i] = hex.EncodeToString(key[:])
+		r.lastChat[i] = time.Time{}
 		r.seats[i], c.room, c.seat = c, r, i
-		if !slices.Contains(r.seats[:], nil) {
-			r.game = newGame()
-		}
 	} else if r.seats[c.seat] != c {
 		return "连接已被替换"
+	} else if cmd.Type == "cancel" && r.quick {
+		// 与开局共用同一把锁，客户端收到确认后再离开。
+		if r.game != nil {
+			return "牌局已经开始，请从桌内暂离"
+		}
+		r.seats[c.seat], r.tokens[c.seat], c.room = nil, "", nil
+		c.send(map[string]string{"type": "canceled", "room": r.id})
 	} else if r.game == nil {
 		return "请等待四人入座"
 	} else if cmd.Type == "chat" {

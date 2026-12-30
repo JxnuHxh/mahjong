@@ -16,6 +16,7 @@ import android.widget.Toast;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
@@ -26,6 +27,7 @@ import okhttp3.WebSocketListener;
 import okio.ByteString;
 
 public final class MainActivity extends Activity {
+    private static final String QUICK = "快速场";
     private final OkHttpClient http = new OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build();
     private WebSocket socket;
     private WebSocket micRequest;
@@ -34,6 +36,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences savedSeat;
     private int failures;
     boolean reconnecting;
+    boolean canceling;
     private final Runnable retry = () -> enter(resumeRoom());
     GameAudio audio;
     TableVoice voice;
@@ -63,20 +66,37 @@ public final class MainActivity extends Activity {
     }
 
     String resumeRoom() {
-        return savedSeat.getString("room", "");
+        return savedSeat.contains("match") ? QUICK : savedSeat.getString("room", "");
     }
 
     void enter(String room) {
+        connect(room, false);
+    }
+
+    void quick() {
+        connect(QUICK, true);
+    }
+
+    private void connect(String room, boolean quick) {
         if (socket != null) return;
-        reconnecting = !room.isEmpty() && room.equals(resumeRoom());
-        String token = reconnecting ? savedSeat.getString("token", "") : "";
+        boolean matching = QUICK.equals(room);
+        reconnecting = !quick && !room.isEmpty() && room.equals(resumeRoom());
+        String token = reconnecting ? savedSeat.getString(matching ? "match" : "token", "") : "";
         table.show(null, true);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Request request = new Request.Builder().url(BuildConfig.SERVER_URL).build();
         socket = http.newWebSocket(request, new WebSocketListener() {
             @Override public void onOpen(WebSocket ws, Response response) {
-                if (!token.isEmpty()) {
-                    ws.send("{\"type\":\"resume\",\"room\":" + JSONObject.quote(room)
+                if (quick) {
+                    // 第四位可能还没收到房号就断线。先保存本次凭证，取消时仍可返回原桌。
+                    runOnUiThread(() -> {
+                        if (ws != socket) return;
+                        String key = UUID.randomUUID().toString().replace("-", "");
+                        savedSeat.edit().putString("match", key).apply();
+                        send("{\"type\":\"quick\",\"token\":" + JSONObject.quote(key) + "}");
+                    });
+                } else if (!token.isEmpty()) {
+                    ws.send("{\"type\":\"resume\",\"room\":" + JSONObject.quote(matching ? "" : room)
                             + ",\"token\":" + JSONObject.quote(token) + "}");
                 } else ws.send(room.isEmpty() ? "{\"type\":\"create\"}" :
                         "{\"type\":\"join\",\"room\":" + JSONObject.quote(room) + "}");
@@ -91,22 +111,31 @@ public final class MainActivity extends Activity {
                     if (ws != socket) return;
                     try {
                         JSONObject state = new JSONObject(text);
-                        if ("chat".equals(state.optString("type"))) {
+                        if ("canceled".equals(state.optString("type"))) {
+                            savedSeat.edit().remove("match").apply();
+                            leave();
+                        } else if ("chat".equals(state.optString("type"))) {
                             table.message(state.getInt("seat"), state.getString("text"));
                         } else if (state.has("error")) {
                             if (table.waiting) {
-                                if (reconnecting) savedSeat.edit().clear().apply();
+                                if (matching) savedSeat.edit().remove("match").apply();
+                                else if (reconnecting) savedSeat.edit().clear().apply();
                                 leave();
-                            } else if (!"chat".equals(state.optString("request"))) table.unlock();
+                            } else if ("cancel".equals(state.optString("request"))) canceling = false;
+                            else if (!"chat".equals(state.optString("request"))) table.unlock();
                             toast(state.optString("error"));
                         } else {
                             String key = state.optString("token");
-                            if (!key.isEmpty() && !key.equals(savedSeat.getString("token", ""))) {
-                                savedSeat.edit().putString("room", state.getString("room")).putString("token", key).apply();
+                            if (!key.isEmpty() && state.isNull("game")) {
+                                if (!key.equals(savedSeat.getString("match", "")))
+                                    savedSeat.edit().putString("match", key).apply();
+                            } else if (!key.isEmpty() && !key.equals(savedSeat.getString("token", ""))) {
+                                savedSeat.edit().clear().putString("room", state.getString("room")).putString("token", key).apply();
                             } else if (key.isEmpty() && state.getString("room").equals(resumeRoom())) {
                                 savedSeat.edit().clear().apply();
                             }
                             table.show(state, false);
+                            if (!table.matching()) canceling = false;
                             syncVoice();
                             reconnecting = false;
                             failures = 0;
@@ -135,7 +164,7 @@ public final class MainActivity extends Activity {
                 voice.connect(null, -1, false);
                 ws.cancel();
                 socket = null;
-                if (reconnecting || table.inRound() && !resumeRoom().isEmpty()) {
+                if (reconnecting || savedSeat.contains("match") || table.inRound() && !resumeRoom().isEmpty()) {
                     reconnecting = true;
                     table.show(null, true);
                     table.postDelayed(retry, 1000L << Math.min(3, failures++));
@@ -183,8 +212,16 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT < 33) toast("已复制房号");
     }
 
+    void cancelMatch() {
+        if (canceling || !table.matching()) return;
+        canceling = true;
+        send("{\"type\":\"cancel\"}");
+        table.invalidate();
+    }
+
     private void back() {
-        if (table.waiting) leave();
+        if (table.matching()) cancelMatch();
+        else if (table.waiting) leave();
         else if (socket == null) finish();
         else confirmLeave();
     }
@@ -198,6 +235,7 @@ public final class MainActivity extends Activity {
         voice.reset();
         table.removeCallbacks(retry);
         reconnecting = false;
+        canceling = false;
         failures = 0;
         if (socket != null) socket.cancel();
         socket = null;

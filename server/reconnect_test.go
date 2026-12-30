@@ -31,7 +31,7 @@ func reconnectView(t *testing.T, c *client) snapshot {
 		t.Fatal("未收到本座位的令牌和快照")
 	}
 	for i, key := range c.room.tokens {
-		if i != c.seat && bytes.Contains(b, []byte(key)) {
+		if i != c.seat && !c.room.bots[i] && bytes.Contains(b, []byte(key)) {
 			t.Fatal("座位令牌重复或泄露")
 		}
 	}

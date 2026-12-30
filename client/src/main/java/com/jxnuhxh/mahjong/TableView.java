@@ -68,6 +68,20 @@ final class TableView extends View {
         return game != null && game.isNull("result");
     }
 
+    boolean matching() {
+        return state != null && state.optBoolean("quick") && state.isNull("game");
+    }
+
+    private boolean bot(int seat) {
+        return list(state, "bots").optBoolean(seat);
+    }
+
+    private int botCount() {
+        int n = 0;
+        for (int i = 0; i < 4; i++) if (bot(i)) n++;
+        return n;
+    }
+
     int voiceSeat() {
         return inRound() && state.optBoolean("voice") && BuildConfig.SERVER_URL.startsWith("wss://")
                 ? state.optInt("seat") : -1;
@@ -99,8 +113,9 @@ final class TableView extends View {
                 chat.add(msg.optInt("seat"), msg.optString("text"));
             }
         }
-        // 别人点准备时，保留自己正在按下的“再来一局”。
-        if (!(wasOver && nowOver)) {
+        // 别人入座或点准备时，保留正在按下的“取消匹配”或“再来一局”。
+        boolean stillMatching = matching() && snapshot != null && game == null;
+        if (!(wasOver && nowOver) && !stillMatching) {
             pressed = null;
             hits.clear();
             changedAt = SystemClock.uptimeMillis();
@@ -146,6 +161,7 @@ final class TableView extends View {
             if (seconds > 0 && game.optInt("turn") == snapshot.optInt("seat") && meld.isEmpty())
                 host.audio.prompt();
         } else {
+            if (matching()) deadline = SystemClock.elapsedRealtime() + snapshot.optLong("fillMs");
             chat.updateTurn(false, false, 0);
             host.audio.updateTurn(-1);
         }
@@ -243,12 +259,13 @@ final class TableView extends View {
                 bubbles(c);
                 if (dragging >= 0) drawDrag(c);
             } else score(c, game, result);
-            button(c, "聊天", 338, 45, 122, 58, SEA, chat::show);
-            button(c, "声音", result == null ? 472 : 180, 45, 106, 58, SEA, host.audio::settings);
+            boolean solo = botCount() == 3;
+            if (!solo) button(c, "聊天", 338, 45, 122, 58, SEA, chat::show);
+            button(c, "声音", result != null ? 180 : solo ? 338 : 472, 45, 106, 58, SEA, host.audio::settings);
             int duration = result != null ? 1240 : 870;
             if (elapsed < duration) postInvalidateOnAnimation();
         }
-        if (state != null) {
+        if (state != null && !matching()) {
             button(c, inRound() ? "暂离" : "退出", 1200, 45, 112, 58, DARK, host::confirmLeave);
         }
         c.restore();
@@ -276,17 +293,24 @@ final class TableView extends View {
                 String room = host.resumeRoom();
                 if (!room.isEmpty())
                     button(c, "返回原桌  " + room, 330, 550, 344, 76, GOLD, () -> host.enter(room));
-                button(c, "创建房间", 950, 436, 436, 88, GOLD, () -> host.enter(""));
-                button(c, "加入房间", 950, 548, 436, 88, JADE, host::askRoom);
+                button(c, "快速开局", 950, 419, 460, 86, GOLD, host::quick);
+                box(c, 950, 490, 370, 40, 20, 0xe7052234);
+                text(c, "优先匹配真人  ·  每 5 秒补 1 名 AI", 950, 490, 22, WHITE, false);
+                button(c, "创建房间", 830, 564, 220, 78, JADE, () -> host.enter(""));
+                button(c, "加入房间", 1070, 564, 220, 78, SEA, host::askRoom);
             }
             text(c, "有中买四码  ·  无中买六码  ·  一五九和红中算码", 950, 647, 19, MUTED, false);
             return;
         }
         int n = 0;
         JSONArray online = state.optJSONArray("online");
-        text(c, "房 间 号", 950, 135, 28, MUTED, true);
-        text(c, state.optString("room"), 950, 223, 88, GOLD, true);
-        button(c, "复制房号", 950, 328, 238, 72, SEA, () -> host.copyRoom(state.optString("room")));
+        if (matching()) {
+            matchClock(c);
+        } else {
+            text(c, "房 间 号", 950, 135, 28, MUTED, true);
+            text(c, state.optString("room"), 950, 223, 88, GOLD, true);
+            button(c, "复制房号", 950, 328, 238, 72, SEA, () -> host.copyRoom(state.optString("room")));
+        }
         for (int i = 0; i < 4; i++) {
             boolean here = online.optBoolean(i);
             if (here) n++;
@@ -294,11 +318,32 @@ final class TableView extends View {
             box(c, x, 465, 102, 118, 20, here ? SEA : 0x99426371);
             if (here) Avatar.draw(c, i, x, 445, 30);
             else text(c, WIND[i], x, 445, 37, MUTED, true);
-            String who = i == state.optInt("seat") ? "家 · 我" : "家";
-            text(c, here ? WIND[i]+who : "空位", x, 498, 19, here ? JADE : MUTED, false);
+            String who = i == state.optInt("seat") ? "家 · 我" : bot(i) ? "家 · AI" : "家";
+            text(c, here ? WIND[i]+who : "空位", x, 498, 19, bot(i) ? GOLD : here ? JADE : MUTED, false);
         }
-        text(c, "等待好友入座   " + n + " / 4", 950, 589, 29, WHITE, true);
-        text(c, "满四人自动开局", 950, 642, 22, MUTED, false);
+        if (matching()) {
+            text(c, "正在匹配   " + n + " / 4", 950, 564, 26, WHITE, true);
+            button(c, host.canceling ? "正在取消…" : "取消匹配", 950, 637, 252, 68, SEA, host::cancelMatch);
+        } else {
+            text(c, "等待好友入座   " + n + " / 4", 950, 589, 29, WHITE, true);
+            text(c, "好友房只等真人，满四人自动开局", 950, 642, 22, MUTED, false);
+        }
+    }
+
+    private void matchClock(Canvas c) {
+        long left = Math.max(0, deadline - SystemClock.elapsedRealtime());
+        int sec = (int) ((left + 999) / 1000);
+        text(c, "快速开局", 950, 98, 46, WHITE, true);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(10);
+        for (int i = 0; i < 5; i++) {
+            paint.setColor(i < sec ? JADE : 0x5539bba4);
+            c.drawArc(869, 156, 1031, 318, i*72-87, 66, false, paint);
+        }
+        paint.setStyle(Paint.Style.FILL);
+        text(c, sec > 0 ? sec + " 秒" : "···", 950, 235, 54, GOLD, true);
+        text(c, sec > 0 ? "倒计时结束后，1 名 AI 入座" : "正在安排入座", 950, 363, 25, WHITE, true);
+        if (sec > 0) postInvalidateDelayed(left - (sec-1)*1000L);
     }
 
     private void microphone(Canvas c) {
@@ -376,8 +421,13 @@ final class TableView extends View {
         trim(c);
         TurnLight.illuminate(c, relative, elapsed);
         if (mine) box(c, 640, 580, 1280, 5, 0, seconds <= 10 ? 0xffff6859 : GOLD);
-        button(c, "房号  " + state.optString("room"), 136, 45, 230, 58, DARK,
-                () -> host.copyRoom(state.optString("room")));
+        if (state.optBoolean("quick")) {
+            int n = botCount();
+            button(c, n == 0 ? "快速场 · 全真人" : "快速场 · " + n + " 名 AI", 136, 45, 230, 58, DARK, null);
+        } else {
+            button(c, "房号  " + state.optString("room"), 136, 45, 230, 58, DARK,
+                    () -> host.copyRoom(state.optString("room")));
+        }
         for (int i = 0; i < 4; i++) {
             int seat = (me+i)%4;
             JSONObject p = g.optJSONArray("players").optJSONObject(seat);
@@ -395,7 +445,10 @@ final class TableView extends View {
             if (active) box(c, x, y, 194, 68, 34, 0x66ffca56);
             box(c, x, y, 184, 58, 28, active ? GOLD : offline ? 0xff445258 : DARK);
             Avatar.draw(c, seat, x-62, y, active ? 28 : 24);
-            if (voiceSeat() >= 0) {
+            if (bot(seat)) {
+                box(c, x-40, y+18, 30, 21, 7, 0xff0c4251);
+                text(c, "AI", x-40, y+17, 16, GOLD, true);
+            } else if (voiceSeat() >= 0) {
                 if (seat != me) hits.add(new Hit(new RectF(x-92, y-30, x+92, y+30), -1,
                         () -> host.voice.mute(seat, WIND[seat])));
                 if (host.voice.muted(seat)) {
@@ -446,8 +499,9 @@ final class TableView extends View {
             c.restore();
             flash(c, 640, 295, elapsed-135);
         } else {
+            String status = turn < 0 && state.optBoolean("quick") ? "···" : bot(turn) ? "AI" : null;
             TurnCue.draw(c, relative, claim, hu, state.optInt("left"),
-                    turn < 0 ? "" : WIND[turn], elapsed, seconds);
+                    turn < 0 ? "" : WIND[turn], elapsed, seconds, status);
         }
         if (last >= 0 && !hu) {
             String source = WIND[g.optInt("from")] + "家";
@@ -600,7 +654,7 @@ final class TableView extends View {
         int winner = r.optInt("winner");
         int me = state.optInt("seat");
         boolean draw = winner < 0;
-        String title = draw ? "流局" : (winner == me ? "你" : WIND[winner] + "家") + "自摸胡牌";
+        String title = draw ? "流局" : (winner == me ? "你" : WIND[winner] + "家" + (bot(winner) ? " AI " : "")) + "自摸胡牌";
         text(c, title, 640, 72, 47, GOLD, true);
         if (draw) {
             text(c, "牌墙已空，本局不计分", 640, 269, 30, MUTED, false);
@@ -645,7 +699,7 @@ final class TableView extends View {
             int cx = 304+i*224;
             box(c, cx, 491, 204, 116, 20, i == me ? SEA : DARK);
             Avatar.draw(c, i, cx-65, 466, 20);
-            text(c, WIND[i] + "家" + (i == me ? " · 我" : ""), cx+15, 466, 22, WHITE, false);
+            text(c, WIND[i] + "家" + (i == me ? " · 我" : bot(i) ? " · AI" : ""), cx+15, 466, 22, WHITE, false);
             text(c, (value>0 ? "+" : "") + value, cx, 510, 37, value>0 ? GOLD : MUTED, true);
         }
         int n = 0, online = 0;
@@ -655,7 +709,7 @@ final class TableView extends View {
             if (state.optJSONArray("online").optBoolean(i)) online++;
         }
         boolean done = ready.optBoolean(me);
-        String next = online == 4 ? "再来一局" : "回房等人";
+        String next = online == 4 ? "再来一局" : state.optBoolean("quick") ? "继续匹配" : "回房等人";
         button(c, done ? "已准备  " + n + "/" + online : next, 640, 627, 330, 82, done ? DARK : GOLD,
                 done ? null : () -> send("ready", 0));
     }
