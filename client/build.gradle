@@ -10,8 +10,8 @@ android {
         applicationId 'com.jxnuhxh.mahjong'
         minSdk 26
         targetSdk 36
-        versionCode 9
-        versionName '0.4.3'
+        versionCode 10
+        versionName '0.4.4'
         def endpoint = providers.gradleProperty('serverUrl').getOrElse('ws://10.0.2.2:18080/ws')
         buildConfigField 'String', 'SERVER_URL', groovy.json.JsonOutput.toJson(endpoint)
         manifestPlaceholders = [allowCleartext: endpoint.startsWith('ws://').toString(),

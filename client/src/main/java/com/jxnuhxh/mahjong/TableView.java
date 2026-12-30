@@ -333,7 +333,7 @@ final class TableView extends View {
         if (!matching()) {
             text(c, "房 间 号", 950, 135, 28, MUTED, true);
             text(c, state.optString("room"), 950, 223, 88, GOLD, true);
-            button(c, "复制房号", 950, 328, 238, 72, SEA, () -> host.copyRoom(state.optString("room")));
+            button(c, "复制房号", 950, 328, 238, 72, SEA, () -> host.copyCode("房号", state.optString("room")));
         }
         for (int i = 0; i < 4; i++) {
             boolean here = online.optBoolean(i);
@@ -461,7 +461,7 @@ final class TableView extends View {
             button(c, n == 0 ? "快速场 · 全真人" : "快速场 · " + n + " 名 AI", 136, 45, 230, 58, DARK, null);
         } else {
             button(c, "房号  " + state.optString("room"), 136, 45, 230, 58, DARK,
-                    () -> host.copyRoom(state.optString("room")));
+                    () -> host.copyCode("房号", state.optString("room")));
         }
         for (int i = 0; i < 4; i++) {
             int seat = (me+i)%4;
@@ -846,7 +846,13 @@ final class TableView extends View {
         }
         boolean done = ready.optBoolean(me);
         String next = online == 4 ? "再来一局" : state.optBoolean("quick") ? "继续匹配" : "回房等人";
-        button(c, done ? "已准备  " + n + "/" + online : next, 640, 627, 330, 82, done ? DARK : GOLD,
+        String roundId = state.optString("roundId");
+        boolean hasId = roundId.length() == 16;
+        if (hasId) {
+            button(c, "牌局编号  " + roundId + "   复制", 416, 627, 428, 72, SEA,
+                    () -> host.copyCode("牌局编号", roundId));
+        }
+        button(c, done ? "已准备  " + n + "/" + online : next, hasId ? 864 : 640, 627, hasId ? 428 : 330, 82, done ? DARK : GOLD,
                 done ? null : () -> send("ready", 0));
     }
 

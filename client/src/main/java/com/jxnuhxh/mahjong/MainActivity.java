@@ -207,9 +207,9 @@ public final class MainActivity extends Activity {
                 .setPositiveButton(active ? "暂时离开" : "退出", (d, i) -> leave()).show();
     }
 
-    void copyRoom(String room) {
-        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("房号", room));
-        if (Build.VERSION.SDK_INT < 33) toast("已复制房号");
+    void copyCode(String label, String code) {
+        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(label, code));
+        if (Build.VERSION.SDK_INT < 33) toast("已复制" + label);
     }
 
     void cancelMatch() {
