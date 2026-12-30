@@ -43,22 +43,7 @@ func (g *game) botMove() move {
 		return peng
 	}
 
-	seen := c
-	for seat, player := range g.Players {
-		for _, t := range player.River {
-			seen[t]++
-		}
-		for _, m := range player.Melds {
-			if m.Type == "anGang" && seat != g.Turn {
-				continue
-			}
-			if m.Type == "peng" {
-				seen[m.Tile] += 3
-			} else {
-				seen[m.Tile] += 4
-			}
-		}
-	}
+	seen := g.visibleTiles(g.Turn)
 	best, distance, lowest, chosen := opts[0], 3, 100, 0
 	widest, most := best, 0
 	for _, m := range opts {

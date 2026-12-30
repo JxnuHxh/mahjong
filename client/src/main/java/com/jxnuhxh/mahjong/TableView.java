@@ -32,6 +32,8 @@ final class TableView extends View {
     private final List<Hit> hits = new ArrayList<>();
     private JSONObject state;
     private int selected = -1;
+    private boolean expanded;
+    private final Runnable toggleWaits = () -> expanded = !expanded;
     private int inserted = -1;
     private long arrangedAt;
     private float scale, dx, dy, startX, startY;
@@ -117,8 +119,10 @@ final class TableView extends View {
         }
         // 别人入座或点准备时，保留正在按下的“取消匹配”或“再来一局”。
         boolean stillMatching = matching() && snapshot != null && game == null;
+        boolean stillWaiting = game != null && snapshot.has("waits") && game.optInt("turn") != snapshot.optInt("seat");
         if (!(wasOver && nowOver) && !stillMatching) {
-            pressed = null;
+            // 别家出牌时，允许把已经按下的听牌明细点开。
+            if (!stillWaiting || pressed == null || pressed.click != toggleWaits) pressed = null;
             hits.clear();
             changedAt = SystemClock.uptimeMillis();
         }
@@ -152,6 +156,7 @@ final class TableView extends View {
             }
         }
         state = snapshot;
+        if (!stillWaiting) expanded = false;
         waiting = connecting;
         selected = -1;
         inserted = -1;
@@ -303,7 +308,7 @@ final class TableView extends View {
             Tiles.draw(c, 20, 978, 86, 98, 133);
             c.restore();
             Tiles.draw(c, 27, 890, 48, 120, 163);
-            text(c, "红中赖子麻将", 950, 272, 60, WHITE, true);
+            text(c, host.getTitle().toString(), 950, 272, 64, WHITE, true);
             text(c, "四人自摸   ·   红中万能   ·   可碰杠   ·   七对", 950, 336, 22, MUTED, false);
             if (waiting) {
                 String hint = host.reconnecting ? "正在重连 " + host.resumeRoom() + "…" : "正在连接牌桌…";
@@ -389,9 +394,16 @@ final class TableView extends View {
             float x = i == 1 ? 1156 : i == 3 ? 174 : i == 2 ? 914 : 196;
             float y = i == 0 ? 459 : 133;
             float width = i == 1 || i == 2 ? 222 : 318;
+            if (expanded && i == 2) {
+                x = 1056;
+                y = 104;
+            }
+            if (expanded && i == 1) y = 174;
             if (i == 0 && voiceSeat() >= 0) {
-                x = 338;
-                width = 254;
+                x = expanded ? 270 : 338;
+                width = expanded ? 148 : 254;
+            } else if (expanded && i == 0) {
+                x = 180;
             }
             String s = WIND[seat]+"  "+messages[seat];
             paint.setTypeface(Typeface.DEFAULT_BOLD);
@@ -541,8 +553,10 @@ final class TableView extends View {
         }
         boolean ready = !sent && seconds > 0 && (!dealing || elapsed >= 530);
         if (mine && (landing || !meld.isEmpty())) ready &= elapsed >= 270;
-        hand(c, g, mine && !claim, ready);
+        JSONObject previews = state.optJSONObject("discardWaits");
+        hand(c, g, mine && !claim, ready, hu ? null : previews);
         if (!mine) {
+            waitBar(c, null, 928);
             if (turn < 0) text(c, "等待其他玩家选择", 1090, 540, 23, MUTED, false);
             else if (!state.optJSONArray("online").optBoolean(turn))
                 text(c, WIND[turn] + "家离线，超时自动出牌", 1090, 540, 23, MUTED, false);
@@ -555,6 +569,11 @@ final class TableView extends View {
                 button(c, "已理牌", 1168, 460, 136, 58, DARK, () -> {});
         }
         int right = 1260;
+        // 同时可以杠时，自摸按钮也固定在最右侧。
+        if (hu) {
+            button(c, "自摸胡", right-66, 535, 132, 68, GOLD, () -> send("hu", 0));
+            right -= 150;
+        }
         for (int k = 0; k < moves.length(); k++) {
             JSONObject m = moves.optJSONObject(k);
             String type = m.optString("type");
@@ -563,26 +582,101 @@ final class TableView extends View {
                 case "pass" -> "过";
                 case "peng" -> "碰 " + name(tile);
                 case "gang" -> "明杠 " + name(tile);
-                case "hu" -> "自摸胡";
                 case "anGang" -> "暗杠 " + name(tile);
                 case "buGang" -> "补杠 " + name(tile);
                 default -> "";
             };
             if (label.isEmpty()) continue;
             int w = label.length() >= 4 ? 158 : 132;
-            int color = type.equals("pass") ? DARK : type.equals("hu") || type.equals("gang") ? GOLD : JADE;
+            int color = type.equals("pass") ? DARK : type.equals("gang") ? GOLD : JADE;
             button(c, label, right-w/2f, 535, w, 68, color, () -> send(type, tile));
             right -= w+18;
         }
         if (!claim && selected >= 0) {
             String tile = name(state.optJSONArray("hand").optInt(selected));
             button(c, "打出 " + tile, right-81, 535, 162, 68, hu ? SEA : GOLD, () -> discard(selected));
-        } else if (right == 1260 && seconds > 10) {
+            right -= 180;
+        }
+        boolean hint = (!hu || selected >= 0) && waitBar(c, previews, right);
+        if (!hint && right == 1260 && seconds > 10) {
             text(c, "上拖松手出牌，拉回取消", 1090, 541, 23, WHITE, false);
         }
-        if (seconds <= 10 && right >= 740 && selected < 0) {
+        if (seconds <= 10 && right >= 740 && selected < 0 && (!hint || right >= 1140)) {
             text(c, claim ? "超时将自动过" : "超时将随机出牌", right-120, 536, 24, GOLD, true);
         }
+    }
+
+    private boolean waitBar(Canvas c, JSONObject previews, int right) {
+        JSONArray waits = list(state, "waits");
+        String title = "已听牌";
+        if (previews != null) {
+            JSONArray hand = state.optJSONArray("hand");
+            int index = pressed != null && pressed.index >= 0 ? pressed.index : selected;
+            boolean previewDraw = index < 0 && state.optJSONObject("game").optBoolean("drawn");
+            if (previewDraw) index = hand.length()-1;
+            int tile = hand.optInt(index, -1);
+            waits = list(previews, String.valueOf(tile));
+            if (waits.length() == 0) {
+                String tip = index >= 0 && !previewDraw ? "打出" + name(tile) + "后不听牌" : "点「听」查看可胡的牌";
+                if (right >= 736) text(c, tip, 582, 540, 22, MUTED, false);
+                return true;
+            }
+            title = (previewDraw ? "若打" : "打") + name(tile);
+        }
+        int n = waits.length();
+        if (n == 0) return false;
+        if (expanded) waitDetails(c, title, waits);
+        int slots = Math.min(7, (right-580)/44);
+        if (slots < 1) {
+            button(c, expanded ? "收起" : "听 " + n + " 种", right-56, 535, 112, 64, JADE, toggleWaits);
+            return true;
+        }
+        int shown = Math.min(n, slots), width = 144 + 44*shown;
+        int left = Math.max(430, 640-width/2);
+        if (left+width > right) left = right-width;
+        box(c, left+width/2f, 537, width, 66, 18, expanded ? GOLD : JADE);
+        box(c, left+width/2f, 537, width-4, 62, 16, DARK);
+        text(c, title, left+44, 525, title.length() > 3 ? 19 : 21, GOLD, true);
+        text(c, (previews == null ? "共 " : "听 ") + n + " 种", left+44, 550, 18, WHITE, false);
+        for (int i = 0; i < shown; i++)
+            Tiles.draw(c, waits.optInt(i), left+88+i*44, 510, 40, 54);
+        if (!expanded && shown < n) {
+            text(c, "+" + (n-shown), left+width-31, 525, 20, JADE, true);
+            text(c, "展开", left+width-31, 550, 18, JADE, false);
+        } else text(c, expanded ? "收起" : "详情", left+width-31, 537, 19, JADE, true);
+        hits.add(new Hit(new RectF(left, 500, left+width, 575), -1, toggleWaits));
+        return true;
+    }
+
+    private void waitDetails(Canvas c, String title, JSONArray waits) {
+        int n = waits.length(), cols = Math.min(n, 7);
+        int top = 494-54-90*((n+cols-1)/cols), width = Math.max(338, cols*78+32);
+        box(c, 640, (top+494)/2f, width, 494-top, 20, SEA);
+        box(c, 640, (top+494)/2f, width-4, 490-top, 18, DARK);
+        text(c, title + "  ·  自摸可胡 " + n + " 种", n > cols ? 502 : 640, top+26, 22, GOLD, true);
+        // 多行明细会盖住桌心，在同一行保留回合、余牌和倒计时。
+        if (n > cols) {
+            JSONObject g = state.optJSONObject("game");
+            int turn = g.optInt("turn");
+            boolean mine = turn == state.optInt("seat"), urgent = mine && seconds <= 10;
+            String action = turn < 0 ? "等待碰杠" : WIND[turn] + "家出牌";
+            if (mine) {
+                action = g.optBoolean("claim") ? "你选牌" : canWin(list(state, "moves")) ? "可自摸" : "你出牌";
+                action += " · " + seconds + " 秒";
+            }
+            text(c, "余 " + state.optInt("left") + " 张", 682, top+26, 19, MUTED, false);
+            box(c, 824, top+27, 178, 36, 13, urgent ? 0xffb82220 : mine ? GOLD : SEA);
+            text(c, action, 824, top+26, 21, mine && !urgent ? DARK : WHITE, true);
+        }
+        for (int i = 0; i < n; i++) {
+            int tile = waits.optInt(i);
+            int rowSize = Math.min(cols, n-i+i%cols);
+            float x = 640 + (i%cols - (rowSize-1)/2f)*78;
+            int y = top+50+(i/cols)*90;
+            Tiles.draw(c, tile, x-23, y, 46, 62);
+            text(c, name(tile), x, y+74, 19, WHITE, true);
+        }
+        hits.add(new Hit(new RectF(640-width/2f, top, 640+width/2f, 494), -1, toggleWaits));
     }
 
     private void fly(Canvas c, int tile, float x, float y, float tx, float ty) {
@@ -622,7 +716,7 @@ final class TableView extends View {
         invalidate();
     }
 
-    private void hand(Canvas c, JSONObject g, boolean canDiscard, boolean ready) {
+    private void hand(Canvas c, JSONObject g, boolean canDiscard, boolean ready, JSONObject previews) {
         int me = state.optInt("seat");
         JSONArray tiles = list(state, "hand");
         JSONArray melds = list(g.optJSONArray("players").optJSONObject(me), "melds");
@@ -667,9 +761,15 @@ final class TableView extends View {
             }
             if (raised || match) box(c, x+41, top+55, 88, 119, 12, GOLD);
             Tiles.draw(c, tiles.optInt(k), x, top, 82, 111);
+            int kinds = previews == null ? 0 : list(previews, String.valueOf(tiles.optInt(k))).length();
+            if (kinds > 0) {
+                box(c, x+41, top+110, 54, 25, 11, DARK);
+                box(c, x+41, top+110, 50, 22, 10, raised ? GOLD : JADE);
+                text(c, "听 " + kinds, x+41, top+109, 17, DARK, true);
+            }
             if (canDiscard && ready && top <= 593) {
                 int index = k;
-                hits.add(new Hit(new RectF(x, raised ? 578 : 593, x+84, 704), index, () -> {
+                hits.add(new Hit(new RectF(x, raised ? 578 : 593, x+84, kinds > 0 ? 718 : 704), index, () -> {
                     if (selected == index) discard(index);
                     else {
                         selected = index;
@@ -817,15 +917,20 @@ final class TableView extends View {
         Tiles.draw(c, tile, playedX-47, playedY-63, 94, 127);
         if (sent) return;
         String hint = !releaseToPlay ? "松手取消" : hu ? "松手放弃自摸" : "松手打出 " + name(tile);
+        JSONObject previews = state.optJSONObject("discardWaits");
+        if (releaseToPlay && !hu && previews != null) {
+            int kinds = list(previews, String.valueOf(tile)).length();
+            hint = kinds > 0 ? "松手打出 · 听 " + kinds + " 种" : "松手打出 · 不听牌";
+        }
         // 牌拖进桌面后把提示移回操作区，避免盖住倒计时或其他玩家。
-        float x = Math.max(110, Math.min(1170, playedX)), y = playedY-95;
+        float x = Math.max(122, Math.min(1158, playedX)), y = playedY-95;
         if (y < 375) {
             x = Math.abs(playedX-640) < 165 ? 950 : 640;
             y = 536;
         }
         boolean coversClock = Math.abs(playedX-737) < 96 && Math.abs(playedY-317) < 94;
         if (coversClock) hint += "  ·  " + seconds + " 秒";
-        box(c, x, y, coversClock ? 300 : 204, 44, 22, hu && releaseToPlay ? 0xffbd2924 : DARK);
+        box(c, x, y, coversClock ? 348 : 236, 44, 22, hu && releaseToPlay ? 0xffbd2924 : DARK);
         text(c, hint, x, y-1, 24, hu && releaseToPlay ? WHITE : color, true);
     }
 
@@ -846,6 +951,7 @@ final class TableView extends View {
                         break;
                     }
                 }
+                if (pressed == null || pressed.click != toggleWaits) expanded = false;
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (pressed == null || pressed.index < 0 || sent) return true;

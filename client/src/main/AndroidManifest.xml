@@ -2,7 +2,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <application android:label="红中赖子麻将" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+    <application android:label="广东麻将" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
         android:allowBackup="false" android:icon="@drawable/icon"
         android:networkSecurityConfig="${trustConfig}" android:usesCleartextTraffic="${allowCleartext}">
         <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape"

@@ -70,24 +70,26 @@ type lobby struct {
 }
 
 type snapshot struct {
-	Room    string        `json:"room"`
-	Quick   bool          `json:"quick,omitempty"`
-	Bots    [4]bool       `json:"bots"`
-	FillMS  int64         `json:"fillMs,omitempty"`
-	Token   string        `json:"token,omitempty"`
-	History []chatMessage `json:"history,omitempty"`
-	Rev     int           `json:"rev"`
-	Seat    int           `json:"seat"`
-	Online  [4]bool       `json:"online"`
-	Ready   [4]bool       `json:"ready"`
-	Game    *game         `json:"game"`
-	Left    int           `json:"left"`
-	Counts  [4]int        `json:"counts"`
-	Hand    []int         `json:"hand"`
-	Moves   []move        `json:"moves"`
-	TurnMS  int64         `json:"turnMs,omitempty"`
-	Auto    bool          `json:"auto,omitempty"`
-	Voice   bool          `json:"voice,omitempty"`
+	Room         string        `json:"room"`
+	Quick        bool          `json:"quick,omitempty"`
+	Bots         [4]bool       `json:"bots"`
+	FillMS       int64         `json:"fillMs,omitempty"`
+	Token        string        `json:"token,omitempty"`
+	History      []chatMessage `json:"history,omitempty"`
+	Rev          int           `json:"rev"`
+	Seat         int           `json:"seat"`
+	Online       [4]bool       `json:"online"`
+	Ready        [4]bool       `json:"ready"`
+	Game         *game         `json:"game"`
+	Left         int           `json:"left"`
+	Counts       [4]int        `json:"counts"`
+	Hand         []int         `json:"hand"`
+	Waits        []int         `json:"waits,omitempty"`
+	DiscardWaits map[int][]int `json:"discardWaits,omitempty"`
+	Moves        []move        `json:"moves"`
+	TurnMS       int64         `json:"turnMs,omitempty"`
+	Auto         bool          `json:"auto,omitempty"`
+	Voice        bool          `json:"voice,omitempty"`
 }
 
 func (r *room) playing() bool {
@@ -240,6 +242,7 @@ func (r *room) notify(automatic bool, resumed *client) {
 			s.Game = &view
 			s.Left = len(r.game.Wall)
 			s.Hand = r.game.Players[i].Hand
+			s.Waits, s.DiscardWaits = r.game.waits(i)
 			s.Moves = r.game.moves(i)
 		}
 		c.send(s)
@@ -564,7 +567,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", l.serve)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
-	log.Printf("红中赖子麻将 %s", *addr)
+	log.Printf("广东麻将 %s", *addr)
 	s := http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
 	if *cert != "" || *key != "" {
 		log.Fatal(s.ListenAndServeTLS(*cert, *key))

@@ -1,5 +1,5 @@
 [Unit]
-Description=Hongzhong Mahjong
+Description=Guangdong Mahjong
 After=network.target
 
 [Service]
