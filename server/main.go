@@ -181,9 +181,10 @@ func (l *lobby) broadcast(r *room, automatic bool) {
 		delay := turnLimit
 		if r.bots[r.game.Turn] {
 			// 给落牌和报牌留出时间，碰杠选择稍快一些。
-			delay = time.Duration(1600+rand.IntN(401)) * time.Millisecond
 			if r.game.Claim {
-				delay = 1150 * time.Millisecond
+				delay = time.Duration(1000+rand.IntN(301)) * time.Millisecond
+			} else {
+				delay = time.Duration(1600+rand.IntN(401)) * time.Millisecond
 			}
 		}
 		r.deadline = time.Now().Add(delay)

@@ -214,6 +214,7 @@ func TestQuickClaimPrivacy(t *testing.T) {
 		if bot {
 			r.bots[1], r.seats[1], r.tokens[1] = true, nil, ""
 		}
+		start := time.Now()
 		l.broadcast(r, false)
 		if v := reconnectView(t, r.seats[0]); v.Game.Turn != -1 || v.TurnMS != 0 || len(v.Moves) != 0 {
 			t.Fatal("不能通过座号或响应时长提前判断谁能碰杠")
@@ -222,8 +223,8 @@ func TestQuickClaimPrivacy(t *testing.T) {
 			if v := reconnectView(t, r.seats[1]); v.Game.Turn != 1 || v.TurnMS < 59000 || len(v.Moves) == 0 {
 				t.Fatal("响应本人应看到完整操作和时限")
 			}
-		} else if left := time.Until(r.deadline); left < 1050*time.Millisecond || left > 1150*time.Millisecond {
-			t.Fatal("AI 碰杠响应应等待 1.15 秒")
+		} else if r.deadline.Before(start.Add(time.Second)) || time.Until(r.deadline) > 1300*time.Millisecond {
+			t.Fatal("AI 碰杠响应应等待 1.0 至 1.3 秒")
 		}
 	}
 }

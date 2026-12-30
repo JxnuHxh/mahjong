@@ -42,38 +42,42 @@ func (g *game) waits(seat int) ([]int, map[int][]int) {
 		return nil, nil
 	}
 	seen := g.visibleTiles(seat)
-	hand := make([]int, size)
-	copy(hand, p.Hand)
-	draws := func(i int) []int {
-		hand[i] = red
-		if !canWin(hand, open) { // 万能牌也胡不了就无需逐张试。
-			return nil
-		}
-		var wins []int
-		for t, n := range seen {
-			if n < 4 {
-				hand[i] = t
-				if canWin(hand, open) {
-					wins = append(wins, t)
-				}
-			}
-		}
-		return wins
-	}
+	c := countTiles(p.Hand)
 	if len(p.Hand) == size-1 {
-		return draws(size - 1), nil
+		return winningDraws(c, open, seen), nil
 	}
 	after := make(map[int][]int)
-	for i, t := range p.Hand {
-		if i != 0 && t == p.Hand[i-1] {
+	for t, n := range c {
+		if n == 0 {
 			continue
 		}
-		if wins := draws(i); len(wins) > 0 {
+		c[t]--
+		if wins := winningDraws(c, open, seen); len(wins) > 0 {
 			after[t] = wins
 		}
-		hand[i] = t
+		c[t]++
 	}
 	return nil, after
+}
+
+// c 为等摸时的手牌。玩家提示和 AI 试算用同一套听口。
+func winningDraws(c counts, open int, seen counts) []int {
+	c[red]++
+	if !canWinCounts(c, open) { // 万能牌也胡不了就无需逐张试。
+		return nil
+	}
+	c[red]--
+	var wins []int
+	for t, n := range seen {
+		if n < 4 {
+			c[t]++
+			if canWinCounts(c, open) {
+				wins = append(wins, t)
+			}
+			c[t]--
+		}
+	}
+	return wins
 }
 
 func sevenPairs(c counts) bool {
@@ -86,10 +90,10 @@ func sevenPairs(c counts) bool {
 
 // 每副已碰、杠的牌都占一个面子，七对只允许门清。
 func canWin(hand []int, open int) bool {
-	if len(hand) != 14-3*open {
-		return false
-	}
-	c := countTiles(hand)
+	return len(hand) == 14-3*open && canWinCounts(countTiles(hand), open)
+}
+
+func canWinCounts(c counts, open int) bool {
 	if open == 0 && sevenPairs(c) {
 		return true
 	}

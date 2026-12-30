@@ -2,6 +2,8 @@ package main
 
 import "slices"
 
+const botGain = 4 // 至少多四张未见牌，才为扩听而碰或改变一向听的弃牌。
+
 func (g *game) botMove() move {
 	opts := g.moves(g.Turn)
 	if len(opts) == 0 {
@@ -27,81 +29,130 @@ func (g *game) botMove() move {
 	for _, n := range c[:red] {
 		pairs += n / 2
 	}
-	seven := len(p.Melds) == 0 && pairs >= 5
-	// 假设下一张是万能红中，复用胡牌判断检查听牌。听牌后不再碰或明杠。
-	hand := slices.Clone(p.Hand)
-	if g.Claim && (seven || canWin(append(hand, red), len(p.Melds))) {
-		return pass
-	}
-	if !seven && kong.Type != "" {
-		return kong
-	}
-	if g.Claim {
-		if botLinks(c, peng.Tile) >= 3 {
-			return pass
+	open := len(p.Melds)
+	seven := open == 0 && pairs >= 5
+	seen := g.visibleTiles(g.Turn)
+	if !g.Claim {
+		if !seven && kong.Type != "" {
+			return kong
 		}
-		return peng
+		discard, _ := botDiscard(c, open, seen, seven)
+		return discard
 	}
 
-	seen := g.visibleTiles(g.Turn)
-	best, distance, lowest, chosen := opts[0], 3, 100, 0
+	waits := winningDraws(c, open, seen)
+	if len(waits) > 0 {
+		if kong.Type != "" {
+			after := c
+			after[g.Last] -= 3
+			// 四张牌都已可见，听口相同就不会损失未见张数。
+			if slices.Equal(waits, winningDraws(after, open+1, seen)) {
+				return kong
+			}
+		}
+		if (g.From+1)%4 == g.Turn {
+			return pass // 已听且马上轮到自己摸牌。
+		}
+	} else if !seven {
+		if kong.Type != "" {
+			return kong
+		}
+		if botLinks(c, peng.Tile) < 3 {
+			return peng
+		}
+	}
+
+	// 原本会过时，试算碰后实际会打哪张。七对也可以转为普通胡。
+	c[g.Last] -= 2
+	_, outs := botDiscard(c, open+1, seen, false)
+	if outs >= unseen(waits, seen)+botGain {
+		return peng
+	}
+	return pass
+}
+
+func unseen(tiles []int, seen counts) int {
+	total := 0
+	for _, t := range tiles {
+		total += 4 - seen[t]
+	}
+	return total
+}
+
+// 返回弃牌和打出后能自摸的未见张数，未听时返回零张。
+func botDiscard(c counts, open int, seen counts, seven bool) (move, int) {
+	best, distance, lowest, chosen := move{"discard", red}, 3, 100, 0
 	widest, most := best, 0
-	for _, m := range opts {
-		t := m.Tile
-		if m.Type != "discard" || t == red {
+	for t, n := range c[:red] {
+		if n == 0 {
 			continue
 		}
-		// 未见张数包含别人手里的牌，拟打出的牌仍算已见。
-		keep := botLinks(c, t) + 4*(c[t]-1)
-		if seven && c[t]%2 == 0 {
+		keep := botLinks(c, t) + 4*(n-1)
+		if seven && n%2 == 0 {
 			keep += 20
 		}
-		i := slices.Index(hand, t)
-		hand[i] = red
-		steps, outs := 2, 0
-		if canWin(hand, len(p.Melds)) {
+		c[t]--
+		steps, outs := 2, unseen(winningDraws(c, open, seen), seen)
+		if outs > 0 {
 			steps = 0
-			for draw, n := range seen {
-				if n >= 4 {
-					continue
-				}
-				hand[i] = draw
-				if canWin(hand, len(p.Melds)) {
-					outs += 4 - n
-				}
+		} else if distance > 0 {
+			outs = botImprovingDraws(c, open, seen)
+			if outs > 0 {
+				steps = 1
 			}
-		} else if distance > 0 && botOneAway(hand, len(p.Melds)) {
-			steps = 1
 		}
-		hand[i] = t
-		if outs > most {
+		c[t]++
+		m := move{"discard", t}
+		if steps < distance || steps == distance && outs > most {
 			widest, most = m, outs
 		}
 		if steps < distance || steps == distance && keep < lowest {
 			best, distance, lowest, chosen = m, steps, keep, outs
 		}
 	}
-	// 只差一张时保留原有牌形偏好，但不能选已没有任何可胡牌的听口。
-	if most > chosen+1 || chosen == 0 && most > 0 {
-		return widest
+	if distance == 0 {
+		if most > chosen+1 {
+			return widest, most
+		}
+		return best, chosen
 	}
-	return best
+	if most >= chosen+botGain {
+		return widest, 0
+	}
+	return best, 0
 }
 
-// 弃牌位置已用红中占位。再试换掉一张，判断牌形能否在下一次摸打后听牌。
-func botOneAway(hand []int, open int) bool {
-	for i, t := range hand {
-		if t == red || i > 0 && hand[i-1] == t {
+// 用一张红中占住将来的自摸牌，枚举下一次弃牌，合并能进听的摸牌。
+func botImprovingDraws(c counts, open int, seen counts) int {
+	var useful [red + 1]bool
+	total := 0
+	c[red]++
+	for t, n := range c[:red] {
+		if n == 0 {
 			continue
 		}
-		hand[i] = red
-		ok := canWin(hand, open)
-		hand[i] = t
-		if ok {
-			return true
+		c[t]--
+		for _, draw := range winningDraws(c, open, seen) {
+			if useful[draw] {
+				continue
+			}
+			// 摸后红中已见完时，确认还有其他牌能胡。
+			nextSeen := seen
+			nextSeen[draw]++
+			if nextSeen[red] == 4 {
+				next := c
+				next[red]--
+				next[draw]++
+				if len(winningDraws(next, open, nextSeen)) == 0 {
+					continue
+				}
+			}
+			useful[draw] = true
+			total += 4 - seen[draw]
 		}
+		c[t]++
 	}
-	return false
+	return total
 }
 
 // 同花色相邻算两分，隔一张算一分。
