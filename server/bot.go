@@ -43,28 +43,80 @@ func (g *game) botMove() move {
 		return peng
 	}
 
-	best, lowest := opts[0], 100
+	seen := c
+	for seat, player := range g.Players {
+		for _, t := range player.River {
+			seen[t]++
+		}
+		for _, m := range player.Melds {
+			if m.Type == "anGang" && seat != g.Turn {
+				continue
+			}
+			if m.Type == "peng" {
+				seen[m.Tile] += 3
+			} else {
+				seen[m.Tile] += 4
+			}
+		}
+	}
+	best, distance, lowest, chosen := opts[0], 3, 100, 0
+	widest, most := best, 0
 	for _, m := range opts {
 		t := m.Tile
 		if m.Type != "discard" || t == red {
 			continue
 		}
-		// 牌形分最多 18。做七对时保对加 20，能听牌减 50，优先打分低的牌。
+		// 未见张数包含别人手里的牌，拟打出的牌仍算已见。
 		keep := botLinks(c, t) + 4*(c[t]-1)
 		if seven && c[t]%2 == 0 {
 			keep += 20
 		}
 		i := slices.Index(hand, t)
 		hand[i] = red
+		steps, outs := 2, 0
 		if canWin(hand, len(p.Melds)) {
-			keep -= 50
+			steps = 0
+			for draw, n := range seen {
+				if n >= 4 {
+					continue
+				}
+				hand[i] = draw
+				if canWin(hand, len(p.Melds)) {
+					outs += 4 - n
+				}
+			}
+		} else if distance > 0 && botOneAway(hand, len(p.Melds)) {
+			steps = 1
 		}
 		hand[i] = t
-		if keep < lowest {
-			best, lowest = m, keep
+		if outs > most {
+			widest, most = m, outs
+		}
+		if steps < distance || steps == distance && keep < lowest {
+			best, distance, lowest, chosen = m, steps, keep, outs
 		}
 	}
+	// 只差一张时保留原有牌形偏好，但不能选已没有任何可胡牌的听口。
+	if most > chosen+1 || chosen == 0 && most > 0 {
+		return widest
+	}
 	return best
+}
+
+// 弃牌位置已用红中占位。再试换掉一张，判断牌形能否在下一次摸打后听牌。
+func botOneAway(hand []int, open int) bool {
+	for i, t := range hand {
+		if t == red || i > 0 && hand[i-1] == t {
+			continue
+		}
+		hand[i] = red
+		ok := canWin(hand, open)
+		hand[i] = t
+		if ok {
+			return true
+		}
+	}
+	return false
 }
 
 // 同花色相邻算两分，隔一张算一分。

@@ -50,6 +50,7 @@ final class TableView extends View {
     private int elapsed;
     private boolean dealing, landing;
     private String meld = "";
+    private int newMeld = -1;
     private float playedX, playedY;
 
     private record Hit(RectF area, int index, Runnable click) {}
@@ -122,6 +123,7 @@ final class TableView extends View {
         }
         landing = false;
         meld = "";
+        newMeld = -1;
         if (old != null && game != null && !dealing && !wasOver) {
             int from = game.optInt("from");
             landing = game.optInt("last") >= 0 && riverSize(game, from) > riverSize(old, from);
@@ -142,7 +144,8 @@ final class TableView extends View {
                     String kind = a.optJSONObject(j).optString("type");
                     if (j >= b.length() || !kind.equals(b.optJSONObject(j).optString("type"))) {
                         host.audio.meld(kind.equals("peng"));
-                        meld = WIND[turn] + "家  " + (kind.equals("peng") ? "碰" : "杠");
+                        newMeld = j;
+                        meld = WIND[turn] + "家  " + meldName(kind);
                     }
                 }
             }
@@ -208,6 +211,21 @@ final class TableView extends View {
 
     private static String name(int t) {
         return t == 27 ? "红中" : "一二三四五六七八九".charAt(t % 9) + SUIT[t / 9];
+    }
+
+    private static String meldName(String type) {
+        return switch (type) {
+            case "peng" -> "碰";
+            case "anGang" -> "暗杠";
+            case "buGang" -> "补杠";
+            default -> "杠";
+        };
+    }
+
+    private void highlightMeld(Canvas c, int index, float x, float y, float width, float height) {
+        if (index != newMeld || elapsed >= 850) return;
+        int alpha = Math.min(188, (850-elapsed) / 2);
+        box(c, x+width/2, y+height/2, width+6, height+6, 9, alpha << 24 | (GOLD & 0xffffff));
     }
 
     private void text(Canvas c, String s, float x, float y, float size, int color, boolean bold) {
@@ -304,9 +322,7 @@ final class TableView extends View {
         }
         int n = 0;
         JSONArray online = state.optJSONArray("online");
-        if (matching()) {
-            matchClock(c);
-        } else {
+        if (!matching()) {
             text(c, "房 间 号", 950, 135, 28, MUTED, true);
             text(c, state.optString("room"), 950, 223, 88, GOLD, true);
             button(c, "复制房号", 950, 328, 238, 72, SEA, () -> host.copyRoom(state.optString("room")));
@@ -322,7 +338,7 @@ final class TableView extends View {
             text(c, here ? WIND[i]+who : "空位", x, 498, 19, bot(i) ? GOLD : here ? JADE : MUTED, false);
         }
         if (matching()) {
-            text(c, "正在匹配   " + n + " / 4", 950, 564, 26, WHITE, true);
+            matchClock(c, n);
             button(c, host.canceling ? "正在取消…" : "取消匹配", 950, 637, 252, 68, SEA, host::cancelMatch);
         } else {
             text(c, "等待好友入座   " + n + " / 4", 950, 589, 29, WHITE, true);
@@ -330,7 +346,7 @@ final class TableView extends View {
         }
     }
 
-    private void matchClock(Canvas c) {
+    private void matchClock(Canvas c, int occupied) {
         long left = Math.max(0, deadline - SystemClock.elapsedRealtime());
         int sec = (int) ((left + 999) / 1000);
         text(c, "快速开局", 950, 98, 46, WHITE, true);
@@ -343,6 +359,9 @@ final class TableView extends View {
         paint.setStyle(Paint.Style.FILL);
         text(c, sec > 0 ? sec + " 秒" : "···", 950, 235, 54, GOLD, true);
         text(c, sec > 0 ? "倒计时结束后，1 名 AI 入座" : "正在安排入座", 950, 363, 25, WHITE, true);
+        int remaining = sec + 5 * (3 - occupied);
+        String eta = remaining > 0 ? "    预计 " + remaining + " 秒后开局" : "";
+        text(c, "正在匹配  " + occupied + " / 4" + eta, 950, 564, 24, WHITE, true);
         if (sec > 0) postInvalidateDelayed(left - (sec-1)*1000L);
     }
 
@@ -466,8 +485,11 @@ final class TableView extends View {
                     JSONObject m = melds.optJSONObject(k);
                     float mx = i == 2 ? 785 + 83*k : x + (k%2)*84-42;
                     float my = i == 2 ? 45 : 330 + (k/2)*72;
+                    if (active) highlightMeld(c, k, mx-34, my-25, 38, 52);
                     Tiles.draw(c, m.optInt("tile"), mx-34, my-25, 38, 52);
-                    text(c, m.optString("type").equals("peng") ? "碰" : "杠", mx+18, my, 22, WHITE, true);
+                    String label = meldName(m.optString("type"));
+                    boolean wide = label.length() == 2;
+                    text(c, label, mx+(wide ? 27 : 22), my, wide ? 18 : 22, WHITE, true);
                 }
             }
             JSONArray river = list(p, "river");
@@ -495,7 +517,7 @@ final class TableView extends View {
             c.scale(zoom, zoom, 640, 295);
             box(c, 640, 295, 174, 81, 17, GOLD);
             box(c, 640, 295, 166, 73, 14, 0xffac342b);
-            text(c, meld, 640, 293, 38, WHITE, true);
+            text(c, meld, 640, 293, meld.length() > 5 ? 31 : 38, WHITE, true);
             c.restore();
             flash(c, 640, 295, elapsed-135);
         } else {
@@ -602,10 +624,11 @@ final class TableView extends View {
             JSONObject m = melds.optJSONObject(k);
             boolean peng = m.optString("type").equals("peng");
             int count = peng ? 3 : 4;
+            if (canDiscard) highlightMeld(c, k, x, 635, count*40, 56);
             for (int j = 0; j < count; j++) {
                 Tiles.draw(c, m.optInt("tile"), x+j*40, 635, 40, 56);
             }
-            String type = peng ? "碰" : m.optString("type").equals("anGang") ? "暗杠" : "杠";
+            String type = meldName(m.optString("type"));
             text(c, type, x+count*20, 610, 22, MUTED, true);
             x += 176;
         }
@@ -672,25 +695,24 @@ final class TableView extends View {
                 Tiles.draw(c, hand.optInt(j), x+56*j, 132, 55, 75);
             JSONArray codes = list(r, "codes");
             int hit = r.optInt("hits");
-            int shown = 0;
             for (int i = 0; i < codes.length(); i++) {
                 int tile = codes.optInt(i);
                 float cx = 640 + (i-(codes.length()-1)/2f)*92;
                 boolean matched = tile == 27 || tile%9 == 0 || tile%9 == 4 || tile%9 == 8;
                 int age = elapsed - 210 - i*110;
                 float flip = Math.min(1, Math.max(0, age/190f));
-                if (matched && flip > .5f) shown++;
-                if (matched && flip == 1) flash(c, cx, 335, age-190);
+                boolean showHit = matched && flip == 1;
+                if (showHit) flash(c, cx, 335, age-190);
                 c.save();
                 c.scale(Math.max(.035f, Math.abs((float)Math.cos(flip*Math.PI))), 1, cx, 335);
-                if (matched && flip > .5f) box(c, cx, 335, 76, 99, 12, GOLD);
+                if (showHit) box(c, cx, 335, 76, 99, 12, GOLD);
                 Tiles.draw(c, flip < .5f ? -1 : tile, cx-33, 291, 66, 89);
                 c.restore();
-                if (matched && flip > .5f) text(c, "+1", cx, 401, 21, GOLD, true);
+                if (showHit) text(c, "+1", cx, 401, 21, GOLD, true);
             }
             boolean revealed = elapsed >= 300 + codes.length()*110;
-            String summary = "买 " + codes.length() + " 码     中 " + shown + " 码";
-            if (revealed) summary += "     每家付 " + (hit+1) + " 分";
+            String summary = "买 " + codes.length() + " 码     " +
+                    (revealed ? "中 " + hit + " 码     每家付 " + (hit+1) + " 分" : "正在翻码…");
             text(c, summary, 640, 254, 26, WHITE, true);
             if (!revealed) return;
         }
